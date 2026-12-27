@@ -1,17 +1,17 @@
 ---
 name: edgar-xray
 description: >-
-  Run institutional US equity fundamental valuation, CFA Level I-III quantitative
-  diagnostics, forensic accounting screens, 10-K/8-K/Form 4 audits, real zero-key
-  public Alt-Data checks, and multi-ticker watchlist correlation analysis directly from
-  official SEC EDGAR XBRL filings. Use when analyzing a US stock's valuation, testing
-  implied growth expectations, screening for accounting/earnings-management red flags, or
+  Run institutional US equity fundamental valuation, quantitative diagnostics,
+  forensic accounting screens, 10-K/8-K/Form 4 audits, real zero-key public Alt-Data
+  checks, and multi-ticker watchlist correlation analysis directly from official SEC
+  EDGAR XBRL filings. Use when analyzing a US stock's valuation, testing implied
+  growth expectations, screening for accounting/earnings-management red flags, or
   running a short-risk / portfolio correlation review.
 ---
 
 # EDGAR X-Ray — The Investor's First Exam (US Equity Diligence)
 
-Deterministic, zero-dependency Python 3.10+ equity diligence workflow over live SEC EDGAR XBRL statements, raw `10-K`/`8-K`/`Form 4`/`Form 144` filings, CFA Level I–III metrics (including Piotroski 0–9 F-Score, Quick/Current ratios, DOL/DFL, Refinancing Cliff, Net Shareholder Yield, 6M Max Drawdown & 95% CVaR), market liquidity/volatility feeds, and SIC-routed public Alt-Data APIs.
+Deterministic, zero-dependency Python 3.10+ equity diligence workflow over live SEC EDGAR XBRL statements, raw `10-K`/`8-K`/`Form 4`/`Form 144` filings, institutional quantitative diagnostics (including Piotroski 0–9 F-Score, Quick/Current ratios, DOL/DFL, Refinancing Cliff, Net Shareholder Yield, 6M Max Drawdown & 95% CVaR), market liquidity/volatility feeds, and SIC-routed public Alt-Data APIs.
 
 ## Strict Compliance, Zero-MNPI & Verification Rules
 
@@ -23,9 +23,9 @@ Deterministic, zero-dependency Python 3.10+ equity diligence workflow over live 
 
 ## Workflows
 
-Read [methodology.md](./references/methodology.md) when you need the exact equations behind operating reformulation, `g_implied`, `w`, `r(g)`, CFA Level I–III metrics, or forensic models.
+Read [methodology.md](./references/methodology.md) when you need the exact equations behind operating reformulation, `g_implied`, `w`, `r(g)`, institutional quantitative metrics, or forensic models.
 
-### 1. Fast Core Valuation & CFA Triage (`value_engine.py`)
+### 1. Fast Core Valuation & Quantitative Triage (`value_engine.py`)
 ```bash
 export SEC_EDGAR_USER_AGENT="YourResearchApp/1.0 (you@domain.com)"
 python3 <skill_dir>/scripts/value_engine.py TICKER
@@ -55,5 +55,5 @@ python3 <skill_dir>/scripts/xray_engine.py --watchlist NVDA,AVGO,PANW,SMCI,DUOL
 Ranks up to 50 tickers by active forensic/governance alerts (including `Silent XBRL Restatements` and `Form 144 / 8-K / NT` counts), computes `ADTV` liquidity, `Risk-Parity` inverse-vol weights, and flags correlated short-squeeze exposure (`rho >= 0.65`) over 6-month daily returns. Add `--deep-watchlist` to include full `10-K` and `Form 4` scans across every ticker.
 
 ### 4. Delivering Institutional Memos
-- For Long Value / Compounder evaluation, structure the memo using [long-value-memo-template.md](./references/long-value-memo-template.md) (including the CFA Level III Behavioral Pre-Mortem Checklist).
+- For Long Value / Compounder evaluation, structure the memo using [long-value-memo-template.md](./references/long-value-memo-template.md) (including the Behavioral Pre-Mortem Checklist).
 - For Short / Accounting-Risk / Overvaluation diligence, structure the memo using [short-pitch-template.md](./references/short-pitch-template.md) (including the 5-Axis Evaluator, Tiered Catalysts, and Crowd/Mob Regime Guardrail).

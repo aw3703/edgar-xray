@@ -577,8 +577,8 @@ class TestValueEngine(unittest.TestCase):
         self.assertIn("Contingent Dilution Overhang", divs)
         self.assertIn("Convertible Debt Overhang", divs)
 
-    def test_reoi_serial_acquirer_dta_release_and_cfa_diagnostics(self) -> None:
-        # Serial acquirer: NI +50%, NOA +3x, ReOI falls -> Empire-Building Trap + DTA release + CFA L1-L3
+    def test_reoi_serial_acquirer_dta_release_and_quant_diagnostics(self) -> None:
+        # Serial acquirer: NI +50%, NOA +3x, ReOI falls -> Empire-Building Trap + DTA release + quant diagnostics
         yr1 = _make_sample_annual(
             2023, rev=1000.0, ni=100.0, ocf=120.0, cash_st=50.0, debt=200.0, equity=500.0, ta=900.0
         )
@@ -613,14 +613,14 @@ class TestValueEngine(unittest.TestCase):
         self.assertIn("Serial-Acquirer / Empire-Building Trap", divs)
 
         quote = {"adtv_20d_usd": 8_000_000.0, "days_to_liquidate_10m": 12.5, "liquidity_tier": "Thin Liquidity ($5M-$20M ADTV — elevated impact cost)"}
-        cfa = value_engine.compute_cfa_diagnostics([yr1, yr2, yr3], refs, val, quote)
-        self.assertTrue(cfa["dupont_5_factor"]["available"])
-        self.assertTrue(cfa["dupont_5_factor"]["tax_windfall_flag"])
-        self.assertTrue(cfa["cash_conversion_cycle"]["supplier_stretch_flag"])
-        self.assertTrue(cfa["dual_accruals"]["dual_accruals_flag"])
-        self.assertTrue(cfa["dirty_surplus"]["dirty_surplus_flag"])
-        self.assertTrue(cfa["intangibles_and_pension"]["asc350_impairment_risk"])
-        self.assertGreaterEqual(len(cfa["cfa_flags"]), 5)
+        quant = value_engine.compute_quant_diagnostics([yr1, yr2, yr3], refs, val, quote)
+        self.assertTrue(quant["dupont_5_factor"]["available"])
+        self.assertTrue(quant["dupont_5_factor"]["tax_windfall_flag"])
+        self.assertTrue(quant["cash_conversion_cycle"]["supplier_stretch_flag"])
+        self.assertTrue(quant["dual_accruals"]["dual_accruals_flag"])
+        self.assertTrue(quant["dirty_surplus"]["dirty_surplus_flag"])
+        self.assertTrue(quant["intangibles_and_pension"]["asc350_impairment_risk"])
+        self.assertGreaterEqual(len(quant["diagnostic_flags"]), 5)
 
     def test_employee_count_non_usd_ipo_lockup_vs_seasoned_and_form144(self) -> None:
         from datetime import date, timedelta
@@ -727,7 +727,7 @@ class TestValueEngine(unittest.TestCase):
         self.assertIn("SBC Dilution Absorption", divs_l)
         self.assertIn("Asset-Liquidation Boosted FCF", divs_l)
 
-    def test_cfa_piotroski_liquidity_dol_refi_cliff_and_tail_risk(self) -> None:
+    def test_quant_piotroski_liquidity_dol_refi_cliff_and_tail_risk(self) -> None:
         # High quality value company -> Piotroski >= 7 + DOL + Refinancing Cliff
         yr1 = _make_sample_annual(
             2024, rev=1000.0, ni=80.0, ocf=70.0, cash_st=50.0, debt=900.0, equity=400.0,
@@ -769,13 +769,13 @@ class TestValueEngine(unittest.TestCase):
         self.assertIsNotNone(q_live["daily_skewness"])
         self.assertLess(q_live["hist_cvar_95_daily"], 0.0)
 
-        cfa = value_engine.compute_cfa_diagnostics([yr1, yr2], refs, val, q_live)
-        self.assertGreaterEqual(cfa["piotroski_f_score"]["score"], 8)
-        self.assertAlmostEqual(cfa["operating_financial_leverage"]["dol"], 1.0, places=3)
-        self.assertTrue(cfa["credit_and_refinancing"]["underinvestment_flag"])
-        self.assertTrue(cfa["credit_and_refinancing"]["refi_cliff_flag"])
-        self.assertAlmostEqual(cfa["shareholder_yield_and_justified"]["net_shareholder_yield"], (40.0 + 60.0 - 10.0) / 1500.0, places=4)
-        self.assertEqual(cfa["liquidity_and_erp"]["max_drawdown_6m"], q_live["max_drawdown_6m"])
+        quant = value_engine.compute_quant_diagnostics([yr1, yr2], refs, val, q_live)
+        self.assertGreaterEqual(quant["piotroski_f_score"]["score"], 8)
+        self.assertAlmostEqual(quant["operating_financial_leverage"]["dol"], 1.0, places=3)
+        self.assertTrue(quant["credit_and_refinancing"]["underinvestment_flag"])
+        self.assertTrue(quant["credit_and_refinancing"]["refi_cliff_flag"])
+        self.assertAlmostEqual(quant["shareholder_yield_and_justified"]["net_shareholder_yield"], (40.0 + 60.0 - 10.0) / 1500.0, places=4)
+        self.assertEqual(quant["liquidity_and_erp"]["max_drawdown_6m"], q_live["max_drawdown_6m"])
 
 
 if __name__ == "__main__":

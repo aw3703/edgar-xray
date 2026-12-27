@@ -46,19 +46,19 @@ Rather than guessing terminal perpetuity growth rates or CAPM betas:
 
 ---
 
-## 3. CFA Level I–III Quantitative Diagnostics
+## 3. Institutional Quantitative Diagnostics
 
-- **Liquidity & Leverage (CFA L1)**: Current Ratio, Quick Ratio $(\text{FA}+\text{AR})/\text{CL}$, Cash Ratio, Degree of Operating Leverage ($\text{DOL} = \%\Delta \text{EBIT} / \%\Delta \text{Rev}$), Degree of Financial Leverage ($\text{DFL} = \text{EBIT}/(\text{EBIT}-\text{Int})$), and $\text{DTL} = \text{DOL} \times \text{DFL}$.
+- **Liquidity & Leverage**: Current Ratio, Quick Ratio $(\text{FA}+\text{AR})/\text{CL}$, Cash Ratio, Degree of Operating Leverage ($\text{DOL} = \%\Delta \text{EBIT} / \%\Delta \text{Rev}$), Degree of Financial Leverage ($\text{DFL} = \text{EBIT}/(\text{EBIT}-\text{Int})$), and $\text{DTL} = \text{DOL} \times \text{DFL}$.
 - **Piotroski F-Score (0–9)**: 9 binary quality signals spanning Profitability (ROA, OCF, $\Delta$ROA, OCF $>$ NI), Leverage/Liquidity ($\Delta$LT Debt/Assets, $\Delta$Current Ratio, No Share Dilution), and Operating Efficiency ($\Delta$Gross Margin, $\Delta$Asset Turnover).
-- **Credit & Debt Refinancing Cliff (CFA L1/L2)**: $\text{CapEx}/\text{D\&A}$ ($<0.70\text{x}$ underinvestment warning), $\text{OCF}/\text{Debt}$, and embedded pre-tax debt interest cost vs. market refinancing benchmark ($r_f + 150\text{ bps}$).
-- **Net Shareholder Yield & Justified P/B (CFA L2)**: $(\text{Dividends} + \text{Buybacks} - \text{Equity Issuance}) / \text{MktCap}$ and $(\text{ROCE} - g_{\text{gdp}})/(r_E - g_{\text{gdp}})$.
-- **5-Factor Extended DuPont (CFA L1)**:
+- **Credit & Debt Refinancing Cliff**: $\text{CapEx}/\text{D\&A}$ ($<0.70\text{x}$ underinvestment warning), $\text{OCF}/\text{Debt}$, and embedded pre-tax debt interest cost vs. market refinancing benchmark ($r_f + 150\text{ bps}$).
+- **Net Shareholder Yield & Justified P/B**: $(\text{Dividends} + \text{Buybacks} - \text{Equity Issuance}) / \text{MktCap}$ and $(\text{ROCE} - g_{\text{gdp}})/(r_E - g_{\text{gdp}})$.
+- **5-Factor Extended DuPont**:
   $$\text{ROE} = \underbrace{\frac{\text{NI}}{\text{EBT}}}_{\text{Tax Burden}} \times \underbrace{\frac{\text{EBT}}{\text{EBIT}}}_{\text{Int. Burden}} \times \underbrace{\frac{\text{EBIT}}{\text{Rev}}}_{\text{EBIT Margin}} \times \underbrace{\frac{\text{Rev}}{\text{Avg TA}}}_{\text{Asset Turn}} \times \underbrace{\frac{\text{Avg TA}}{\text{Avg Eq}}}_{\text{Fin. Leverage}}$$
-- **Full Cash Conversion Cycle (CFA L1)**: $\text{CCC} = \text{DSO} + \text{DSI} - \text{DPO}$, with $\Delta \text{DPO} > +15\text{d}$ flagged for vendor-payable stretching.
-- **Dual Accruals Cross-Check (CFA L2)**: Compares Balance-Sheet Accruals $(\Delta \text{NOA} / \text{Avg NOA})$ against Cash-Flow Accruals $((\text{NI} - \text{OCF} - \text{CFI}) / \text{Avg NOA})$.
-- **Sustainable Growth Rate (CFA L2)**: $\text{SGR} = \text{ROCE} \times (1 - \text{Payout Ratio})$; compares internal capacity against realized revenue growth.
-- **Dirty-Surplus / OCI Bleed & ASC 350 Risk (CFA L2)**: Measures $\text{Comprehensive Income} - \text{Net Income}$, tracks `AOCI`, and flags $(\text{Goodwill} + \text{Intangibles}) / \text{CSE} > 30\%$ when $P/B < 1.05\text{x}$.
-- **Liquidity, Tail Risk & Implied ERP (CFA L3)**: Computes 20-day Average Daily Dollar Volume ($\text{ADTV}$), trading days required to exit a $\$10\text{M}$ block at $10\%$ daily volume participation, Equity Risk Premium spread $(E_1/P_0 - r_f)$, 6M Max Drawdown, annualized Downside Semi-Deviation, daily log-return skewness, 95% Historical Daily CVaR, and inverse-volatility **Risk-Parity** basket weights ($w_i \propto 1/\sigma_i$).
+- **Full Cash Conversion Cycle**: $\text{CCC} = \text{DSO} + \text{DSI} - \text{DPO}$, with $\Delta \text{DPO} > +15\text{d}$ flagged for vendor-payable stretching.
+- **Dual Accruals Cross-Check**: Compares Balance-Sheet Accruals $(\Delta \text{NOA} / \text{Avg NOA})$ against Cash-Flow Accruals $((\text{NI} - \text{OCF} - \text{CFI}) / \text{Avg NOA})$.
+- **Sustainable Growth Rate**: $\text{SGR} = \text{ROCE} \times (1 - \text{Payout Ratio})$; compares internal capacity against realized revenue growth.
+- **Dirty-Surplus / OCI Bleed & ASC 350 Risk**: Measures $\text{Comprehensive Income} - \text{Net Income}$, tracks `AOCI`, and flags $(\text{Goodwill} + \text{Intangibles}) / \text{CSE} > 30\%$ when $P/B < 1.05\text{x}$.
+- **Liquidity, Tail Risk & Implied ERP**: Computes 20-day Average Daily Dollar Volume ($\text{ADTV}$), trading days required to exit a $\$10\text{M}$ block at $10\%$ daily volume participation, Equity Risk Premium spread $(E_1/P_0 - r_f)$, 6M Max Drawdown, annualized Downside Semi-Deviation, daily log-return skewness, 95% Historical Daily CVaR, and inverse-volatility **Risk-Parity** basket weights ($w_i \propto 1/\sigma_i$).
 
 ---
 

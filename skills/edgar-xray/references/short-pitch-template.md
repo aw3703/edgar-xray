@@ -11,7 +11,7 @@
      - *Probabilistic*: Growth/margin deceleration below `g_implied`, finished-goods glut, Alt-Data divergence.
 2. **5-Axis Institutional Short Pitch Evaluator (1–5 Scale)**
    - Narrative / Behavioral | Accounting & Filings | Diligence Verification | Variant Edge vs. Street | Squeeze & Liquidity Risk Mitigation.
-3. **Forensic, CFA & Primary Document Evidence Pack**
+3. **Forensic, Quantitative & Primary Document Evidence Pack**
    - Statistical Screens: `Beneish M`, `Dechow F`, `Montier C`, `Benford MAD / p-value`, Multi-Reserve `Q-Score`, Dual `BS/CF` Accruals, `SGR` Deficit.
    - Modern Signals: D&A useful-life extension, bad-debt & DTA reserve releases, finished-goods skew, software/contract-cost capitalization creep, non-marketable stakes & off-balance purchase obligations, Q4 hockey-stick, workforce drop.
    - Primary Filings: Auditor & PCAOB ID check, boilerplate-filtered `10-K` footnote snippets, `SPE/VIE/RVG/SCF` complexity counts, `SEC CORRESP` comment letters, confirmed `8-K 5.02` CFO/CAO exits.

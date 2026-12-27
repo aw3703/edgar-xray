@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""EDGAR X-Ray: Institutional US Equity Accounting, CFA L1-L3, Forensic, Alt-Data & Portfolio Engine."""
+"""EDGAR X-Ray: Institutional US Equity Accounting, Quantitative Diagnostics, Forensic, Alt-Data & Portfolio Engine."""
 
 from __future__ import annotations
 
@@ -44,7 +44,7 @@ from value_engine import (  # noqa: E402
     _fmt_ps,
     _safe_div,
     analyze_ticker,
-    compute_cfa_diagnostics,
+    compute_quant_diagnostics,
     compute_forensic_screen,
     compute_valuation_anchor,
     reformulate_statements,
@@ -2039,7 +2039,7 @@ def run_xray_analysis(
     use_cache: bool = True,
     cache_dir: Path | None = DEFAULT_CACHE_DIR,
 ) -> dict:
-    """Execute complete Value Investing, CFA L1-L3, Forensic, and Public Alt-Data pipeline."""
+    """Execute complete Value Investing, Quantitative Diagnostics, Forensic, and Public Alt-Data pipeline."""
     cik_info = resolve_entity(ticker, use_cache=use_cache, cache_dir=cache_dir)
     submissions = fetch_submissions(cik_info["cik10"], use_cache=use_cache, cache_dir=cache_dir)
     company_facts = fetch_company_facts(cik_info["cik10"], use_cache=use_cache, cache_dir=cache_dir)
@@ -2104,7 +2104,7 @@ def run_xray_analysis(
         sic_int=metadata.get("sic_int"),
     )
     sec_events = extract_sec_events(submissions, lookback_days=1095)
-    cfa = compute_cfa_diagnostics(
+    quant = compute_quant_diagnostics(
         annual,
         ref_objs,
         valuation,
@@ -2124,7 +2124,7 @@ def run_xray_analysis(
         "reformulated": ref_dicts,
         "valuation": valuation,
         "forensic": forensic,
-        "cfa_diagnostics": cfa,
+        "quant_diagnostics": quant,
         "sec_events": sec_events,
         "restatement_diffs": extracted["restatement_diffs"][:12],
     }
@@ -2283,7 +2283,7 @@ def compute_correlation_matrix(
 
 
 def compute_risk_parity_weights(vols: dict[str, float]) -> dict[str, float]:
-    """Compute CFA L3 inverse-volatility risk-parity weights across tickers with valid positive vols."""
+    """Compute inverse-volatility risk-parity weights across tickers with valid positive vols."""
     valid = {k: v for k, v in vols.items() if v is not None and v > 1e-6}
     if not valid:
         return {}
@@ -2371,8 +2371,8 @@ def run_watchlist_screen(
                 except Exception:
                     pass
 
-            cfa_w = core.get("cfa_diagnostics") or {}
-            pio_w = (cfa_w.get("piotroski_f_score") or {}).get("score")
+            quant_w = core.get("quant_diagnostics") or {}
+            pio_w = (quant_w.get("piotroski_f_score") or {}).get("score")
             rows.append(
                 {
                     "ticker": norm_t,
@@ -2470,14 +2470,14 @@ def format_watchlist_markdown(wl: dict) -> str:
 
 
 def format_xray_markdown(payload: dict) -> str:
-    """Render unified EDGAR X-Ray Value, CFA L1-L3, Forensic, and Alt-Data Markdown report."""
+    """Render unified EDGAR X-Ray Value, Quantitative Diagnostics, Forensic, and Alt-Data Markdown report."""
     core = payload["core"]
     pro = payload["pro"]
     m = core["metadata"]
     q = core["quote"]
     val = core["valuation"]
     for_sec = core["forensic"]
-    cfa = core.get("cfa_diagnostics") or {}
+    quant = core.get("quant_diagnostics") or {}
     ttm = core.get("ttm") or {}
     q4s = core.get("q4_seasonality") or {}
     qs = pro["reserve_and_sustainability"]
@@ -2580,26 +2580,26 @@ def format_xray_markdown(payload: dict) -> str:
         extra_id_parts.append(f"FCF Regime: `{latest_ref_x['fcf_regime']}`")
     lines.append(f"- **Identity & Cash Classification Audit**: {' | '.join(extra_id_parts)}")
 
-    # 2. CFA Level I-III Quantitative Diagnostics
-    if cfa.get("available"):
-        lines.append("\n## 2. CFA Level I-III Quantitative Diagnostics")
-        dp = cfa.get("dupont_5_factor") or {}
+    # 2. Institutional Quantitative Diagnostics
+    if quant.get("available"):
+        lines.append("\n## 2. Institutional Quantitative Diagnostics")
+        dp = quant.get("dupont_5_factor") or {}
         if dp.get("available"):
             lines.append(
-                f"- **5-Factor DuPont (CFA L1)**: Tax Burden `{_fmt_num(dp['tax_burden'])}x` x Int Burden `{_fmt_num(dp['interest_burden'])}x` x EBIT Margin `{_fmt_pct(dp['ebit_margin'])}` x Asset Turn `{_fmt_num(dp['asset_turnover'])}x` x Leverage `{_fmt_num(dp['financial_leverage'])}x` = **ROE `{_fmt_pct(dp['roe_product'])}`**"
+                f"- **5-Factor DuPont**: Tax Burden `{_fmt_num(dp['tax_burden'])}x` x Int Burden `{_fmt_num(dp['interest_burden'])}x` x EBIT Margin `{_fmt_pct(dp['ebit_margin'])}` x Asset Turn `{_fmt_num(dp['asset_turnover'])}x` x Leverage `{_fmt_num(dp['financial_leverage'])}x` = **ROE `{_fmt_pct(dp['roe_product'])}`**"
             )
-        ccc = cfa.get("cash_conversion_cycle") or {}
-        liq_r = cfa.get("liquidity_ratios") or {}
-        lev_o = cfa.get("operating_financial_leverage") or {}
-        pio = cfa.get("piotroski_f_score") or {}
-        cre = cfa.get("credit_and_refinancing") or {}
-        sy = cfa.get("shareholder_yield_and_justified") or {}
+        ccc = quant.get("cash_conversion_cycle") or {}
+        liq_r = quant.get("liquidity_ratios") or {}
+        lev_o = quant.get("operating_financial_leverage") or {}
+        pio = quant.get("piotroski_f_score") or {}
+        cre = quant.get("credit_and_refinancing") or {}
+        sy = quant.get("shareholder_yield_and_justified") or {}
         lines.append(
-            f"- **Cash Conversion & Liquidity (CFA L1)**: `Current = {_fmt_num(liq_r.get('current_ratio'))}x`, `Quick = {_fmt_num(liq_r.get('quick_ratio'))}x`, `Cash = {_fmt_num(liq_r.get('cash_ratio'))}x` | `DPO = {_fmt_num(ccc.get('dpo_days'), 1)}d` (`Δ {_fmt_num(ccc.get('dpo_delta_days'), 1)}d`) | `CCC = {_fmt_num(ccc.get('ccc_days'), 1)}d` | `EBIT/Int = {_fmt_num(ccc.get('interest_coverage'))}x` | `OCF/NI = {_fmt_num(ccc.get('ocf_to_ni'))}x`"
+            f"- **Cash Conversion & Liquidity**: `Current = {_fmt_num(liq_r.get('current_ratio'))}x`, `Quick = {_fmt_num(liq_r.get('quick_ratio'))}x`, `Cash = {_fmt_num(liq_r.get('cash_ratio'))}x` | `DPO = {_fmt_num(ccc.get('dpo_days'), 1)}d` (`Δ {_fmt_num(ccc.get('dpo_delta_days'), 1)}d`) | `CCC = {_fmt_num(ccc.get('ccc_days'), 1)}d` | `EBIT/Int = {_fmt_num(ccc.get('interest_coverage'))}x` | `OCF/NI = {_fmt_num(ccc.get('ocf_to_ni'))}x`"
         )
         if pio.get("available"):
             lines.append(
-                f"- **Piotroski F-Score & Operating Leverage (CFA L1/L2)**: **`F-Score = {pio['score']} / 9`** (**{pio['tier']}**) | `DOL = {_fmt_num(lev_o.get('dol'))}x`, `DFL = {_fmt_num(lev_o.get('dfl'))}x`, `DTL = {_fmt_num(lev_o.get('dtl'))}x`"
+                f"- **Piotroski F-Score & Operating Leverage**: **`F-Score = {pio['score']} / 9`** (**{pio['tier']}**) | `DOL = {_fmt_num(lev_o.get('dol'))}x`, `DFL = {_fmt_num(lev_o.get('dfl'))}x`, `DTL = {_fmt_num(lev_o.get('dtl'))}x`"
             )
         if cre.get("capex_to_da") is not None or cre.get("implied_pretax_debt_rate") is not None:
             refi_str = (
@@ -2608,22 +2608,22 @@ def format_xray_markdown(payload: dict) -> str:
                 else ""
             )
             lines.append(
-                f"- **Credit & Reinvestment Cadence (CFA L1/L2)**: `CapEx/D&A = {_fmt_num(cre.get('capex_to_da'))}x` | `OCF/Debt = {_fmt_num(cre.get('ocf_to_debt'))}x`{refi_str}"
+                f"- **Credit & Reinvestment Cadence**: `CapEx/D&A = {_fmt_num(cre.get('capex_to_da'))}x` | `OCF/Debt = {_fmt_num(cre.get('ocf_to_debt'))}x`{refi_str}"
             )
         if sy.get("available"):
             lines.append(
-                f"- **Shareholder Yield & Justified P/B (CFA L2)**: `Gross Payout Yield = {_fmt_pct(sy.get('gross_payout_yield'))}` | **`Net Shareholder Yield = {_fmt_pct(sy.get('net_shareholder_yield'))}`** (after equity/option issuance) | `Justified P/B (GDP) = {_fmt_num(sy.get('justified_pb_gdp'))}x`"
+                f"- **Shareholder Yield & Justified P/B**: `Gross Payout Yield = {_fmt_pct(sy.get('gross_payout_yield'))}` | **`Net Shareholder Yield = {_fmt_pct(sy.get('net_shareholder_yield'))}`** (after equity/option issuance) | `Justified P/B (GDP) = {_fmt_num(sy.get('justified_pb_gdp'))}x`"
             )
-        da = cfa.get("dual_accruals") or {}
-        sg = cfa.get("sustainable_growth") or {}
-        ds = cfa.get("dirty_surplus") or {}
-        ip = cfa.get("intangibles_and_pension") or {}
-        lq = cfa.get("liquidity_and_erp") or {}
+        da = quant.get("dual_accruals") or {}
+        sg = quant.get("sustainable_growth") or {}
+        ds = quant.get("dirty_surplus") or {}
+        ip = quant.get("intangibles_and_pension") or {}
+        lq = quant.get("liquidity_and_erp") or {}
         lines.append(
-            f"- **Dual Accruals & SGR (CFA L2)**: `BS Accruals = {_fmt_pct(da.get('bs_accruals_ratio'))}` vs `CF Accruals = {_fmt_pct(da.get('cf_accruals_ratio'))}` | `SGR = {_fmt_pct(sg.get('sgr'))}` vs `Sales Growth = {_fmt_pct(sg.get('latest_rev_growth'))}`"
+            f"- **Dual Accruals & SGR**: `BS Accruals = {_fmt_pct(da.get('bs_accruals_ratio'))}` vs `CF Accruals = {_fmt_pct(da.get('cf_accruals_ratio'))}` | `SGR = {_fmt_pct(sg.get('sgr'))}` vs `Sales Growth = {_fmt_pct(sg.get('latest_rev_growth'))}`"
         )
         lines.append(
-            f"- **OCI Bleed & Intangibles (CFA L2)**: `Dirty-Surplus (CI - NI) = {_fmt_money(ds.get('dirty_surplus_gap'))}` | `AOCI = {_fmt_money(ds.get('aoci'))}` | `GW+Intang / Eq = {_fmt_pct(ip.get('gw_intang_to_eq'))}` (ASC 350 Risk: `{'YES' if ip.get('asc350_impairment_risk') else 'No'}`)"
+            f"- **OCI Bleed & Intangibles**: `Dirty-Surplus (CI - NI) = {_fmt_money(ds.get('dirty_surplus_gap'))}` | `AOCI = {_fmt_money(ds.get('aoci'))}` | `GW+Intang / Eq = {_fmt_pct(ip.get('gw_intang_to_eq'))}` (ASC 350 Risk: `{'YES' if ip.get('asc350_impairment_risk') else 'No'}`)"
         )
         if lq.get("adtv_20d_usd") is not None or lq.get("implied_erp_spread") is not None or lq.get("max_drawdown_6m") is not None:
             days_str = f"{lq['days_to_liquidate_10m']:.1f}d" if lq.get("days_to_liquidate_10m") is not None else "N/A"
@@ -2633,10 +2633,10 @@ def format_xray_markdown(payload: dict) -> str:
                 else ""
             )
             lines.append(
-                f"- **Liquidity, Tail Risk & ERP (CFA L3)**: `20d ADTV = {_fmt_money(lq.get('adtv_20d_usd'))}` (`{lq.get('liquidity_tier') or 'N/A'}`, `10% Vol Exit $10M = {days_str}`) | `Implied ERP (E/P - r_f) = {_fmt_pct(lq.get('implied_erp_spread'), 2)}`{tail_str}"
+                f"- **Liquidity, Tail Risk & ERP**: `20d ADTV = {_fmt_money(lq.get('adtv_20d_usd'))}` (`{lq.get('liquidity_tier') or 'N/A'}`, `10% Vol Exit $10M = {days_str}`) | `Implied ERP (E/P - r_f) = {_fmt_pct(lq.get('implied_erp_spread'), 2)}`{tail_str}"
             )
-        for cf in cfa.get("cfa_flags", []):
-            lines.append(f"  - **CFA Alert**: {cf}")
+        for df in quant.get("diagnostic_flags", []):
+            lines.append(f"  - **Diagnostic Alert**: {df}")
 
     # 3. Reserve Quality / Sustainability & Scenario Lattice
     lines.append("\n## 3. Reserve Quality, RNOA Sustainability & 5-Year Scenario Lattice")

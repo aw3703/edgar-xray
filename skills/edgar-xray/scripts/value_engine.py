@@ -1196,14 +1196,14 @@ def compute_forensic_screen(
     }
 
 
-def compute_cfa_diagnostics(
+def compute_quant_diagnostics(
     annual: list[dict],
     ref_rows: list[ReformulatedYear],
     valuation: dict,
     quote: dict,
     is_financial_sector: bool = False,
 ) -> dict:
-    """Compute CFA Level I-III ratios: 5-factor DuPont, CCC/DPO, dual accruals, SGR, OCI bleed, ASC 350, and ADTV liquidity."""
+    """Compute institutional quantitative diagnostics: 5-factor DuPont, CCC/DPO, dual accruals, SGR, OCI bleed, ASC 350, and ADTV liquidity."""
     if not annual or not ref_rows:
         return {"available": False, "reason": "Insufficient financial periods."}
 
@@ -1211,9 +1211,9 @@ def compute_cfa_diagnostics(
     t1 = annual[-2] if len(annual) >= 2 else None
     rt = ref_rows[-1]
     rt1 = ref_rows[-2] if len(ref_rows) >= 2 else None
-    cfa_flags: list[str] = []
+    diagnostic_flags: list[str] = []
 
-    # --- CFA Level I: Extended 5-Factor DuPont ---
+    # --- Extended 5-Factor DuPont ---
     ta_t = t.get("total_assets")
     ta_t1 = t1.get("total_assets") if t1 else None
     avg_ta = 0.5 * (ta_t + ta_t1) if (ta_t and ta_t1) else ta_t
@@ -1245,13 +1245,13 @@ def compute_cfa_diagnostics(
             "tax_windfall_flag": tax_windfall,
         }
         if tax_windfall:
-            cfa_flags.append(
-                f"CFA L1 5-Factor DuPont Tax Windfall: Tax Burden = {tax_burden:.2f}x (>1.05x) inflates ROE without operating margin expansion."
+            diagnostic_flags.append(
+                f"5-Factor DuPont Tax Windfall: Tax Burden = {tax_burden:.2f}x (>1.05x) inflates ROE without operating margin expansion."
             )
     else:
         dupont_5f = {"available": False, "reason": "Requires positive EBT, EBIT, Revenue, Avg Assets, and Avg Equity."}
 
-    # --- CFA Level I: Full Cash Conversion Cycle (DSO + DSI - DPO) & Coverage ---
+    # --- Full Cash Conversion Cycle (DSO + DSI - DPO) & Coverage ---
     dso_t = _safe_div((t.get("receivables") or 0.0) * 365.0, rev) if (t.get("receivables") is not None and rev and rev > 0) else None
     dsi_t = _safe_div((t.get("inventory") or 0.0) * 365.0, t.get("cogs")) if (t.get("inventory") is not None and (t.get("cogs") or 0) > 0) else None
     dpo_t = _safe_div((t.get("accounts_payable") or 0.0) * 365.0, t.get("cogs")) if (t.get("accounts_payable") is not None and (t.get("cogs") or 0) > 0) else None
@@ -1266,14 +1266,14 @@ def compute_cfa_diagnostics(
     dpo_delta = (dpo_t - dpo_t1) if (dpo_t is not None and dpo_t1 is not None and not is_financial_sector) else None
     supplier_stretch_flag = bool(dpo_delta is not None and dpo_delta > 15.0)
     if supplier_stretch_flag:
-        cfa_flags.append(
-            f"CFA L1 Supplier-Stretching Alert: DPO jumped {dpo_delta:+.1f}d ({dpo_t1:.1f}d -> {dpo_t:.1f}d) — verify OCF is not boosted by delaying vendor payables."
+        diagnostic_flags.append(
+            f"Supplier-Stretching Alert: DPO jumped {dpo_delta:+.1f}d ({dpo_t1:.1f}d -> {dpo_t:.1f}d) — verify OCF is not boosted by delaying vendor payables."
         )
 
     interest_coverage = _safe_div(ebit, t.get("interest_expense")) if (ebit is not None and (t.get("interest_expense") or 0) > 0) else None
     ocf_to_ni = _safe_div(t.get("ocf"), ni) if (t.get("ocf") is not None and ni > 0) else None
 
-    # --- CFA Level II: Dual Accruals Cross-Check (BS vs CF Accruals) ---
+    # --- Dual Accruals Cross-Check (BS vs CF Accruals) ---
     bs_acc = None
     cf_acc = None
     dual_accruals_flag = False
@@ -1285,31 +1285,31 @@ def compute_cfa_diagnostics(
                 cf_acc = (rt.net_income - t["ocf"] - t["cfi"]) / avg_noa
             dual_accruals_flag = bool(bs_acc > 0.10 and cf_acc is not None and cf_acc > 0.10)
             if dual_accruals_flag:
-                cfa_flags.append(
-                    f"CFA L2 Dual Accruals Warning: Both Balance-Sheet Accruals ({bs_acc:+.1%}) and Cash-Flow Accruals ({cf_acc:+.1%}) exceed +10%."
+                diagnostic_flags.append(
+                    f"Dual Accruals Warning: Both Balance-Sheet Accruals ({bs_acc:+.1%}) and Cash-Flow Accruals ({cf_acc:+.1%}) exceed +10%."
                 )
 
-    # --- CFA Level II: Sustainable Growth Rate (SGR) ---
+    # --- Sustainable Growth Rate (SGR) ---
     payout = _clamp(abs(t.get("dividends_paid") or 0.0) / ni, 0.0, 1.0) if ni > 0 else None
     sgr = rt.roce * (1.0 - payout) if (rt.roce is not None and payout is not None and rt.roce > 0) else None
     rev_growth = _safe_div((rev or 0.0) - (t1.get("revenue") or 0.0), t1.get("revenue")) if (t1 and rev is not None and (t1.get("revenue") or 0) > 0) else None
     sgr_deficit_flag = bool(sgr is not None and rev_growth is not None and rev_growth > sgr + 0.10)
     if sgr_deficit_flag:
-        cfa_flags.append(
-            f"CFA L2 Sustainable Growth Deficit: Sales growth ({rev_growth:+.1%}) outpaces internal SGR ({sgr:.1%}) by >10%, implying external financing or dilution reliance."
+        diagnostic_flags.append(
+            f"Sustainable Growth Deficit: Sales growth ({rev_growth:+.1%}) outpaces internal SGR ({sgr:.1%}) by >10%, implying external financing or dilution reliance."
         )
 
-    # --- CFA Level II: Dirty-Surplus / AOCI Bleed ---
+    # --- Dirty-Surplus / AOCI Bleed ---
     comp_inc = t.get("comprehensive_income")
     dirty_gap = (comp_inc - rt.net_income) if comp_inc is not None else None
     aoci_val = t.get("aoci")
     dirty_flag = bool(dirty_gap is not None and abs(rt.cse) > 1e-6 and abs(dirty_gap) / abs(rt.cse) > 0.05)
     if dirty_flag:
-        cfa_flags.append(
-            f"CFA L2 Dirty-Surplus / OCI Bleed: Comprehensive Income ({_fmt_money(comp_inc)}) diverges from GAAP NI ({_fmt_money(rt.net_income)}) by {_fmt_money(dirty_gap)} (>5% of CSE)."
+        diagnostic_flags.append(
+            f"Dirty-Surplus / OCI Bleed: Comprehensive Income ({_fmt_money(comp_inc)}) diverges from GAAP NI ({_fmt_money(rt.net_income)}) by {_fmt_money(dirty_gap)} (>5% of CSE)."
         )
 
-    # --- CFA Level II: Goodwill/Intangibles Concentration & ASC 350 Impairment Risk ---
+    # --- Goodwill/Intangibles Concentration & ASC 350 Impairment Risk ---
     gw = t.get("goodwill") or 0.0
     intang = t.get("intangibles") or 0.0
     gw_intang_to_eq = _safe_div(gw + intang, rt.cse) if rt.cse > 0 else None
@@ -1322,18 +1322,18 @@ def compute_cfa_diagnostics(
         and gw_intang_to_eq > 0.30
     )
     if asc350_risk:
-        cfa_flags.append(
-            f"CFA L2 ASC 350 Goodwill Impairment Risk: Stock trades at P/B={valuation['p_b']:.2f}x (<1.05x) while Goodwill+Intangibles = {gw_intang_to_eq:.1%} of CSE."
+        diagnostic_flags.append(
+            f"ASC 350 Goodwill Impairment Risk: Stock trades at P/B={valuation['p_b']:.2f}x (<1.05x) while Goodwill+Intangibles = {gw_intang_to_eq:.1%} of CSE."
         )
     pension_status = t.get("pension_funded_status")
 
-    # --- CFA Level III: Trading Liquidity (ADTV) & Implied Equity Risk Premium ---
+    # --- Trading Liquidity (ADTV) & Implied Equity Risk Premium ---
     adtv_20d_usd = quote.get("adtv_20d_usd")
     days_to_liq = quote.get("days_to_liquidate_10m")
     liq_tier = quote.get("liquidity_tier")
     if adtv_20d_usd is not None and adtv_20d_usd < 20_000_000.0:
-        cfa_flags.append(
-            f"CFA L3 Liquidity Guardrail: 20d ADTV = {_fmt_money(adtv_20d_usd)} ({days_to_liq:.1f} days to exit $10M at 10% volume) — elevated market-impact & squeeze hazard."
+        diagnostic_flags.append(
+            f"Liquidity Guardrail: 20d ADTV = {_fmt_money(adtv_20d_usd)} ({days_to_liq:.1f} days to exit $10M at 10% volume) — elevated market-impact & squeeze hazard."
         )
     implied_erp = (
         valuation["e_p"] - valuation["risk_free_rate"]
@@ -1341,7 +1341,7 @@ def compute_cfa_diagnostics(
         else None
     )
 
-    # --- CFA Level I: Short-Term Liquidity Ratios ---
+    # --- Short-Term Liquidity Ratios ---
     ca_t = t.get("current_assets")
     cl_t = t.get("current_liabilities")
     ca_t1 = t1.get("current_assets") if t1 else None
@@ -1356,11 +1356,11 @@ def compute_cfa_diagnostics(
         not is_financial_sector and quick_ratio is not None and quick_ratio < 0.80 and (t.get("ocf") or 0.0) < 0.0
     )
     if liquidity_crunch_flag:
-        cfa_flags.append(
-            f"CFA L1 Liquidity Crunch Risk: Quick Ratio = {quick_ratio:.2f}x (<0.80x) paired with negative Operating Cash Flow ({_fmt_money(t.get('ocf'))})."
+        diagnostic_flags.append(
+            f"Liquidity Crunch Risk: Quick Ratio = {quick_ratio:.2f}x (<0.80x) paired with negative Operating Cash Flow ({_fmt_money(t.get('ocf'))})."
         )
 
-    # --- CFA Level I: Operating & Financial Leverage (DOL, DFL, DTL) ---
+    # --- Operating & Financial Leverage (DOL, DFL, DTL) ---
     dol = None
     ebit_t1 = t1.get("operating_income") if t1 else None
     if not is_financial_sector and ebit is not None and ebit_t1 and ebit_t1 > 0 and rev_growth is not None and abs(rev_growth) >= 0.02:
@@ -1370,7 +1370,7 @@ def compute_cfa_diagnostics(
     dfl = _safe_div(ebit, ebit - int_exp_t) if (ebit and ebit > 0 and int_exp_t > 0 and (ebit - int_exp_t) > 0) else None
     dtl = (dol * dfl) if (dol is not None and dfl is not None) else None
 
-    # --- CFA Level I/II: Piotroski F-Score (0-9 Fundamental Value Quality) ---
+    # --- Piotroski F-Score (0-9 Fundamental Value Quality) ---
     piotroski_f: dict = {"available": False}
     if is_financial_sector:
         piotroski_f = {"available": False, "reason": "Excluded for Financial Sector (SIC 6000-6999)."}
@@ -1409,15 +1409,15 @@ def compute_cfa_diagnostics(
     else:
         piotroski_f = {"available": False, "reason": "Requires >= 2 fiscal years with positive assets."}
 
-    # --- CFA Level I/II: CapEx/D&A, OCF/Debt & Debt Refinancing Cliff ---
+    # --- CapEx/D&A, OCF/Debt & Debt Refinancing Cliff ---
     da_t = t.get("da")
     capex_abs = abs(t.get("capex") or 0.0)
     capex_to_da = _safe_div(capex_abs, da_t) if (da_t and da_t > 0) else None
     underinvestment_flag = bool(not is_financial_sector and capex_to_da is not None and capex_to_da < 0.70 and capex_abs > 0.0)
     capex_surge_flag = bool(not is_financial_sector and capex_to_da is not None and capex_to_da > 2.50)
     if underinvestment_flag:
-        cfa_flags.append(
-            f"CFA L1 CapEx Underinvestment Alert: CapEx/D&A = {capex_to_da:.2f}x (<0.70x) — FCF may be temporarily elevated by deferring maintenance CapEx."
+        diagnostic_flags.append(
+            f"CapEx Underinvestment Alert: CapEx/D&A = {capex_to_da:.2f}x (<0.70x) — FCF may be temporarily elevated by deferring maintenance CapEx."
         )
 
     debt_t = t.get("total_debt") or 0.0
@@ -1439,11 +1439,11 @@ def compute_cfa_diagnostics(
         pretax_base = max(1.0, abs(rt.pretax_income or rt.oi or 1.0))
         refi_cliff_flag = bool(refi_spread_bps > 150.0 and (refi_hit_usd / pretax_base) > 0.10)
         if refi_cliff_flag:
-            cfa_flags.append(
-                f"CFA L2 Debt Refinancing Cliff: Embedded debt cost ({implied_debt_rate:.2%}) sits {refi_spread_bps:.0f} bps below market refi benchmark ({refi_benchmark:.2%}), implying ~{_fmt_money(refi_hit_usd)} annual pretax headwind on rollover."
+            diagnostic_flags.append(
+                f"Debt Refinancing Cliff: Embedded debt cost ({implied_debt_rate:.2%}) sits {refi_spread_bps:.0f} bps below market refi benchmark ({refi_benchmark:.2%}), implying ~{_fmt_money(refi_hit_usd)} annual pretax headwind on rollover."
             )
 
-    # --- CFA Level II: Net Shareholder Yield & Justified P/B ---
+    # --- Net Shareholder Yield & Justified P/B ---
     sh_yield_res: dict = {"available": False}
     if valuation.get("available") and valuation.get("market_cap", 0) > 0:
         mc = valuation["market_cap"]
@@ -1536,7 +1536,7 @@ def compute_cfa_diagnostics(
             "daily_skewness": quote.get("daily_skewness"),
             "hist_cvar_95_daily": quote.get("hist_cvar_95_daily"),
         },
-        "cfa_flags": cfa_flags,
+        "diagnostic_flags": diagnostic_flags,
     }
 
 
@@ -1631,7 +1631,7 @@ def analyze_ticker(
         sic_int=metadata.get("sic_int"),
     )
     sec_events = extract_sec_events(submissions, lookback_days=1095)
-    cfa = compute_cfa_diagnostics(
+    quant = compute_quant_diagnostics(
         annual,
         ref_rows,
         valuation,
@@ -1651,7 +1651,7 @@ def analyze_ticker(
         "reformulated": [asdict(r) for r in ref_rows],
         "valuation": valuation,
         "forensic": forensic,
-        "cfa_diagnostics": cfa,
+        "quant_diagnostics": quant,
         "sec_events": sec_events,
         "restatement_diffs": extracted["restatement_diffs"][:12],
         "raw_annual": [
@@ -1905,26 +1905,26 @@ def format_markdown_report(res: dict) -> str:
                 f"  - `{rd['concept_tag']}` (`{rd['period_end']}`): `{_fmt_money(rd['prior_val'])}` ({rd['prior_filed']}) -> `{_fmt_money(rd['latest_val'])}` ({rd['latest_filed']}, `{rd['pct_change']:+.1%}`)"
             )
 
-    cfa = res.get("cfa_diagnostics") or {}
-    if cfa.get("available"):
-        lines.append("\n## 5. CFA Level I-III Quantitative Diagnostics")
-        dp = cfa.get("dupont_5_factor") or {}
+    quant = res.get("quant_diagnostics") or {}
+    if quant.get("available"):
+        lines.append("\n## 5. Institutional Quantitative Diagnostics")
+        dp = quant.get("dupont_5_factor") or {}
         if dp.get("available"):
             lines.append(
-                f"- **5-Factor DuPont (CFA L1)**: Tax Burden `{_fmt_num(dp['tax_burden'])}x` x Int Burden `{_fmt_num(dp['interest_burden'])}x` x EBIT Margin `{_fmt_pct(dp['ebit_margin'])}` x Asset Turn `{_fmt_num(dp['asset_turnover'])}x` x Leverage `{_fmt_num(dp['financial_leverage'])}x` = **ROE `{_fmt_pct(dp['roe_product'])}`**"
+                f"- **5-Factor DuPont**: Tax Burden `{_fmt_num(dp['tax_burden'])}x` x Int Burden `{_fmt_num(dp['interest_burden'])}x` x EBIT Margin `{_fmt_pct(dp['ebit_margin'])}` x Asset Turn `{_fmt_num(dp['asset_turnover'])}x` x Leverage `{_fmt_num(dp['financial_leverage'])}x` = **ROE `{_fmt_pct(dp['roe_product'])}`**"
             )
-        ccc = cfa.get("cash_conversion_cycle") or {}
-        liq_r = cfa.get("liquidity_ratios") or {}
-        lev_o = cfa.get("operating_financial_leverage") or {}
-        pio = cfa.get("piotroski_f_score") or {}
-        cre = cfa.get("credit_and_refinancing") or {}
-        sy = cfa.get("shareholder_yield_and_justified") or {}
+        ccc = quant.get("cash_conversion_cycle") or {}
+        liq_r = quant.get("liquidity_ratios") or {}
+        lev_o = quant.get("operating_financial_leverage") or {}
+        pio = quant.get("piotroski_f_score") or {}
+        cre = quant.get("credit_and_refinancing") or {}
+        sy = quant.get("shareholder_yield_and_justified") or {}
         lines.append(
-            f"- **Cash Conversion & Liquidity (CFA L1)**: `Current = {_fmt_num(liq_r.get('current_ratio'))}x`, `Quick = {_fmt_num(liq_r.get('quick_ratio'))}x`, `Cash = {_fmt_num(liq_r.get('cash_ratio'))}x` | `DPO = {_fmt_num(ccc.get('dpo_days'), 1)}d` (`Δ {_fmt_num(ccc.get('dpo_delta_days'), 1)}d`) | `CCC = {_fmt_num(ccc.get('ccc_days'), 1)}d` | `EBIT/Int = {_fmt_num(ccc.get('interest_coverage'))}x` | `OCF/NI = {_fmt_num(ccc.get('ocf_to_ni'))}x`"
+            f"- **Cash Conversion & Liquidity**: `Current = {_fmt_num(liq_r.get('current_ratio'))}x`, `Quick = {_fmt_num(liq_r.get('quick_ratio'))}x`, `Cash = {_fmt_num(liq_r.get('cash_ratio'))}x` | `DPO = {_fmt_num(ccc.get('dpo_days'), 1)}d` (`Δ {_fmt_num(ccc.get('dpo_delta_days'), 1)}d`) | `CCC = {_fmt_num(ccc.get('ccc_days'), 1)}d` | `EBIT/Int = {_fmt_num(ccc.get('interest_coverage'))}x` | `OCF/NI = {_fmt_num(ccc.get('ocf_to_ni'))}x`"
         )
         if pio.get("available"):
             lines.append(
-                f"- **Piotroski F-Score & Operating Leverage (CFA L1/L2)**: **`F-Score = {pio['score']} / 9`** (**{pio['tier']}**) | `DOL = {_fmt_num(lev_o.get('dol'))}x`, `DFL = {_fmt_num(lev_o.get('dfl'))}x`, `DTL = {_fmt_num(lev_o.get('dtl'))}x`"
+                f"- **Piotroski F-Score & Operating Leverage**: **`F-Score = {pio['score']} / 9`** (**{pio['tier']}**) | `DOL = {_fmt_num(lev_o.get('dol'))}x`, `DFL = {_fmt_num(lev_o.get('dfl'))}x`, `DTL = {_fmt_num(lev_o.get('dtl'))}x`"
             )
         if cre.get("capex_to_da") is not None or cre.get("implied_pretax_debt_rate") is not None:
             refi_str = (
@@ -1933,22 +1933,22 @@ def format_markdown_report(res: dict) -> str:
                 else ""
             )
             lines.append(
-                f"- **Credit & Reinvestment Cadence (CFA L1/L2)**: `CapEx/D&A = {_fmt_num(cre.get('capex_to_da'))}x` | `OCF/Debt = {_fmt_num(cre.get('ocf_to_debt'))}x`{refi_str}"
+                f"- **Credit & Reinvestment Cadence**: `CapEx/D&A = {_fmt_num(cre.get('capex_to_da'))}x` | `OCF/Debt = {_fmt_num(cre.get('ocf_to_debt'))}x`{refi_str}"
             )
         if sy.get("available"):
             lines.append(
-                f"- **Shareholder Yield & Justified P/B (CFA L2)**: `Gross Payout Yield = {_fmt_pct(sy.get('gross_payout_yield'))}` | **`Net Shareholder Yield = {_fmt_pct(sy.get('net_shareholder_yield'))}`** (after equity/option issuance) | `Justified P/B (GDP) = {_fmt_num(sy.get('justified_pb_gdp'))}x`"
+                f"- **Shareholder Yield & Justified P/B**: `Gross Payout Yield = {_fmt_pct(sy.get('gross_payout_yield'))}` | **`Net Shareholder Yield = {_fmt_pct(sy.get('net_shareholder_yield'))}`** (after equity/option issuance) | `Justified P/B (GDP) = {_fmt_num(sy.get('justified_pb_gdp'))}x`"
             )
-        da = cfa.get("dual_accruals") or {}
-        sg = cfa.get("sustainable_growth") or {}
-        ds = cfa.get("dirty_surplus") or {}
-        ip = cfa.get("intangibles_and_pension") or {}
-        lq = cfa.get("liquidity_and_erp") or {}
+        da = quant.get("dual_accruals") or {}
+        sg = quant.get("sustainable_growth") or {}
+        ds = quant.get("dirty_surplus") or {}
+        ip = quant.get("intangibles_and_pension") or {}
+        lq = quant.get("liquidity_and_erp") or {}
         lines.append(
-            f"- **Dual Accruals & SGR (CFA L2)**: `BS Accruals = {_fmt_pct(da.get('bs_accruals_ratio'))}` vs `CF Accruals = {_fmt_pct(da.get('cf_accruals_ratio'))}` | `SGR = {_fmt_pct(sg.get('sgr'))}` vs `Sales Growth = {_fmt_pct(sg.get('latest_rev_growth'))}`"
+            f"- **Dual Accruals & SGR**: `BS Accruals = {_fmt_pct(da.get('bs_accruals_ratio'))}` vs `CF Accruals = {_fmt_pct(da.get('cf_accruals_ratio'))}` | `SGR = {_fmt_pct(sg.get('sgr'))}` vs `Sales Growth = {_fmt_pct(sg.get('latest_rev_growth'))}`"
         )
         lines.append(
-            f"- **OCI Bleed & Intangibles (CFA L2)**: `Dirty-Surplus Gap (CI - NI) = {_fmt_money(ds.get('dirty_surplus_gap'))}` | `AOCI = {_fmt_money(ds.get('aoci'))}` | `GW+Intang / Eq = {_fmt_pct(ip.get('gw_intang_to_eq'))}` (ASC 350 Risk: `{'YES' if ip.get('asc350_impairment_risk') else 'No'}`)"
+            f"- **OCI Bleed & Intangibles**: `Dirty-Surplus Gap (CI - NI) = {_fmt_money(ds.get('dirty_surplus_gap'))}` | `AOCI = {_fmt_money(ds.get('aoci'))}` | `GW+Intang / Eq = {_fmt_pct(ip.get('gw_intang_to_eq'))}` (ASC 350 Risk: `{'YES' if ip.get('asc350_impairment_risk') else 'No'}`)"
         )
         if lq.get("adtv_20d_usd") is not None or lq.get("implied_erp_spread") is not None or lq.get("max_drawdown_6m") is not None:
             adtv_str = _fmt_money(lq.get("adtv_20d_usd"))
@@ -1959,10 +1959,10 @@ def format_markdown_report(res: dict) -> str:
                 else ""
             )
             lines.append(
-                f"- **Liquidity, Tail Risk & ERP (CFA L3)**: `20d ADTV = {adtv_str}` (`{lq.get('liquidity_tier') or 'N/A'}`, `10% Vol Exit $10M = {days_str}`) | `Implied ERP (E/P - r_f) = {_fmt_pct(lq.get('implied_erp_spread'), 2)}`{tail_str}"
+                f"- **Liquidity, Tail Risk & ERP**: `20d ADTV = {adtv_str}` (`{lq.get('liquidity_tier') or 'N/A'}`, `10% Vol Exit $10M = {days_str}`) | `Implied ERP (E/P - r_f) = {_fmt_pct(lq.get('implied_erp_spread'), 2)}`{tail_str}"
             )
-        for cf in cfa.get("cfa_flags", []):
-            lines.append(f"  - **CFA Alert**: {cf}")
+        for df in quant.get("diagnostic_flags", []):
+            lines.append(f"  - **Diagnostic Alert**: {df}")
 
     lines.append(
         "\n> *Analytical Notice: Figures are derived deterministically from SEC EDGAR XBRL filings and market quotes. They indicate accounting quality and market-implied growth expectations — not an assertion of securities fraud or personalized investment advice.*"

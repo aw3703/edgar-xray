@@ -134,6 +134,11 @@ SECTION_PATTERNS: list[tuple[str, str, re.Pattern[str]]] = [
             re.IGNORECASE,
         ),
     ),
+    (
+        "critical_audit_matters",
+        "Critical Audit Matters (Auditor Report)",
+        re.compile(r"\bCritical\s+Audit\s+Matters?\b", re.IGNORECASE),
+    ),
 ]
 
 _NEXT_HEADING_RE = re.compile(
@@ -436,6 +441,16 @@ _QA_TENSION_PAT = re.compile(
 )
 
 
+_EXCLUSION_PATTERNS: list[tuple[str, str, re.Pattern[str]]] = [
+    ("stock_based_compensation", "Stock-Based Compensation", re.compile(r"stock[- ]based\s+compensation|share[- ]based\s+compensation", re.IGNORECASE)),
+    ("restructuring", "Restructuring / Severance", re.compile(r"\brestructuring\b|\bseverance\b", re.IGNORECASE)),
+    ("acquisition_amortization", "Acquisition / Intangible Amortization", re.compile(r"acquisition[- ]related|amortization\s+of\s+(?:acquired\s+)?intangible|purchase\s+accounting", re.IGNORECASE)),
+    ("litigation_settlement", "Litigation / Regulatory Settlement", re.compile(r"litigation|legal\s+settlement|regulatory\s+settlement", re.IGNORECASE)),
+    ("impairment_writedown", "Impairment / Write-Down", re.compile(r"impairment|write[- ]?down", re.IGNORECASE)),
+    ("transformation_integration", "Transformation / Integration Costs", re.compile(r"transformation\s+cost|integration\s+cost|one[- ]time\s+charge", re.IGNORECASE)),
+]
+
+
 def _extract_matching_sentences(text: str, pattern: re.Pattern[str], limit: int = 5) -> list[str]:
     hits: list[str] = []
     for sent in _split_sentences(text, max_sentences=320):
@@ -451,17 +466,24 @@ def analyze_management_commentary(
     transcript_path: str | None,
     core_snapshot: dict,
 ) -> dict:
-    """Extract 8-K Item 2.02 Exhibit 99.x and optional transcript excerpts, paired with XBRL reality checks."""
+    """Extract 8-K Item 2.02 Exhibit 99.x (multi-quarter) and optional transcript excerpts, paired with XBRL reality checks."""
     sources: list[str] = []
+    seen_sources: set[str] = set()
     combined_chunks: list[str] = []
+    filing_texts: dict[str, str] = {}
 
-    for ex in release_exhibits or []:
+    for idx, ex in enumerate(release_exhibits or []):
         cleaned = html_to_clean_text(ex.get("raw_html") or "")
         if cleaned:
             fdate = ex.get("filing_date") or "N/A"
             fname = ex.get("filename") or "ex99"
-            sources.append(f"SEC 8-K Item 2.02 Exhibit ({fname}, filed {fdate})")
+            src_lbl = f"SEC 8-K Item 2.02 Exhibit ({fname}, filed {fdate})"
+            if src_lbl not in seen_sources:
+                seen_sources.add(src_lbl)
+                sources.append(src_lbl)
             combined_chunks.append(cleaned[:90000])
+            fkey = str(ex.get("accession") or fdate or idx)
+            filing_texts[fkey] = (filing_texts.get(fkey, "") + " " + cleaned[:70000]).strip()
 
     transcript_provided = False
     if transcript_path:
@@ -483,6 +505,7 @@ def analyze_management_commentary(
             "non_gaap_excerpts": [],
             "guidance_excerpts": [],
             "qa_excerpts": [],
+            "nongaap_persistence": {"filings_checked": 0, "category_counts": {}, "persistent_categories": [], "persistent_nongaap_flag": False},
             "reality_cross_checks": [],
             "reason": "No 8-K Item 2.02 earnings release exhibits or local --transcript file available.",
         }
@@ -491,6 +514,23 @@ def analyze_management_commentary(
     non_gaap_hits = _extract_matching_sentences(merged, _NON_GAAP_PAT, limit=6)
     guidance_hits = _extract_matching_sentences(merged, _GUIDANCE_PAT, limit=6)
     qa_hits = _extract_matching_sentences(merged, _QA_TENSION_PAT, limit=5) if transcript_provided else []
+
+    # Multi-quarter Non-GAAP Exclusion Persistence across 8-K releases
+    cat_counts: dict[str, int] = {k: 0 for k, _, _ in _EXCLUSION_PATTERNS}
+    cat_labels = {k: lbl for k, lbl, _ in _EXCLUSION_PATTERNS}
+    for _fkey, ftxt in filing_texts.items():
+        # Focus on non-GAAP adjustment windows when available, fallback to release text
+        for key, _lbl, pat in _EXCLUSION_PATTERNS:
+            if pat.search(ftxt) and _NON_GAAP_PAT.search(ftxt):
+                cat_counts[key] += 1
+    persistent_keys = [k for k, cnt in cat_counts.items() if cnt >= 2]
+    persistent_labels = [cat_labels[k] for k in persistent_keys]
+    nongaap_persistence = {
+        "filings_checked": len(filing_texts),
+        "category_counts": cat_counts,
+        "persistent_categories": persistent_labels,
+        "persistent_nongaap_flag": bool(len(filing_texts) >= 2 and persistent_keys),
+    }
 
     # Deterministic reality cross-checks vs audited XBRL
     ref = (core_snapshot.get("reformulated") or [{}])[-1]
@@ -502,9 +542,13 @@ def analyze_management_commentary(
     for_sec = core_snapshot.get("forensic") or {}
     dso_delta = (for_sec.get("working_capital") or {}).get("dso_delta") if for_sec.get("available") else None
     ttm = core_snapshot.get("ttm") or {}
-    inv_fg = (core_snapshot.get("modern_inv_fg_yoy"))
+    inv_fg = core_snapshot.get("modern_inv_fg_yoy")
 
     checks: list[str] = []
+    if nongaap_persistence["persistent_nongaap_flag"]:
+        checks.append(
+            f"Persistent Non-GAAP Exclusion Alert: {', '.join(persistent_labels)} excluded across multiple ({len(filing_texts)}) consecutive 8-K Item 2.02 earnings releases — treat as recurring operating expenses rather than one-time items."
+        )
     if non_gaap_hits and ni is not None and fcf_cash is not None and fcf_cash > 0 and ni < 0.50 * fcf_cash:
         checks.append(
             f"Non-GAAP / Adjusted Emphasis vs. GAAP Reality: Management highlights Non-GAAP/Adjusted metrics while GAAP NI (${ni/1e6:,.1f}M) is <50% of Cash FCF (${fcf_cash/1e6:,.1f}M) — reconcile SBC (${(ref.get('sbc') or 0)/1e6:,.1f}M) and M&A amortization add-backs."
@@ -535,5 +579,342 @@ def analyze_management_commentary(
         "non_gaap_excerpts": non_gaap_hits,
         "guidance_excerpts": guidance_hits,
         "qa_excerpts": qa_hits,
+        "nongaap_persistence": nongaap_persistence,
         "reality_cross_checks": checks,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Empirical Forensic Modules: CAM Diff, Re-Audit, Exhibit 21 & Disclosure Quality
+# ---------------------------------------------------------------------------
+
+_CAM_THEME_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
+    ("ma_valuation", re.compile(r"business\s+combination|acquisition|fair\s+value\s+of\s+(?:acquired\s+)?intangible|contingent\s+consideration", re.IGNORECASE)),
+    ("goodwill_impairment", re.compile(r"\bgoodwill\b.{0,80}\bimpairment|\bimpairment\b.{0,80}\bgoodwill", re.IGNORECASE)),
+    ("revenue_recognition", re.compile(r"revenue\s+recognition|standalone\s+selling\s+price|variable\s+consideration|principal\s+versus\s+agent|asc\s+606", re.IGNORECASE)),
+    ("tax_reserves", re.compile(r"uncertain\s+tax|valuation\s+allowance|income\s+tax(?:es)?", re.IGNORECASE)),
+    ("credit_loss", re.compile(r"allowance\s+for\s+(?:credit|loan)\s+losses|expected\s+credit\s+loss", re.IGNORECASE)),
+]
+
+_REAUDIT_PAT = re.compile(
+    r"\b(?:re-?audit(?:ed|ing)?|predecessor\s+auditor(?:s)?|audited\s+by\s+other\s+auditors|previously\s+audited\s+by)\b",
+    re.IGNORECASE,
+)
+
+
+def _extract_cam_block(clean_text: str) -> str:
+    sec = extract_10k_sections(clean_text).get("critical_audit_matters", "")
+    if sec:
+        return sec
+    for m in re.finditer(r"\bcritical\s+audit\s+matters?\b", clean_text or "", re.IGNORECASE):
+        if _is_toc_hit(clean_text, m.start(), m.end()):
+            continue
+        win = clean_text[m.start(): min(len(clean_text), m.start() + 6500)]
+        if re.search(r"there\s+(?:are|were)\s+no\s+critical\s+audit\s+matters", win[:180], re.IGNORECASE):
+            continue
+        return win
+    return ""
+
+
+def _cam_themes_for_text(block: str) -> list[str]:
+    if not block:
+        return []
+    return [name for name, pat in _CAM_THEME_PATTERNS if pat.search(block)]
+
+
+def analyze_audit_report_signals(latest_text: str, prior_text: str | None = None) -> dict:
+    """Detect YoY Critical Audit Matter (CAM) shifts and predecessor-auditor re-audit disclosures."""
+    cam_latest = _extract_cam_block(latest_text or "")
+    cam_prior = _extract_cam_block(prior_text or "") if prior_text else ""
+
+    latest_themes = set(_cam_themes_for_text(cam_latest))
+    prior_themes = set(_cam_themes_for_text(cam_prior))
+    new_themes = sorted(latest_themes - prior_themes)
+    new_high_risk = bool(set(new_themes) & {"ma_valuation", "goodwill_impairment", "revenue_recognition"})
+
+    re_audit_hits: list[str] = []
+    txt = latest_text or ""
+    for am in re.finditer(r"report\s+of\s+independent\s+registered\s+public\s+accounting\s+firm", txt, re.IGNORECASE):
+        if _is_toc_hit(txt, am.start(), am.end()):
+            continue
+        win = txt[am.start(): min(len(txt), am.end() + 12000)]
+        rm = _REAUDIT_PAT.search(win)
+        if rm:
+            lo = max(0, rm.start() - 80)
+            hi = min(len(win), rm.end() + 180)
+            re_audit_hits.append(f"...{win[lo:hi].strip()}...")
+            break
+    if not re_audit_hits:
+        rm = _REAUDIT_PAT.search(txt)
+        if rm:
+            lo = max(0, rm.start() - 80)
+            hi = min(len(txt), rm.end() + 180)
+            re_audit_hits.append(f"...{txt[lo:hi].strip()}...")
+
+    return {
+        "available": bool(cam_latest or re_audit_hits),
+        "cam_latest_themes": sorted(latest_themes),
+        "cam_prior_themes": sorted(prior_themes),
+        "new_cam_themes": new_themes,
+        "new_high_risk_cam_flag": new_high_risk,
+        "cam_latest_excerpt": cam_latest[:500] if cam_latest else None,
+        "re_audit_flag": bool(re_audit_hits),
+        "re_audit_snippets": re_audit_hits,
+    }
+
+
+_EX21_ROW_SPLIT_RE = re.compile(r"</?(?:tr|p|div|li|br)\b[^>]*>|\r?\n", re.IGNORECASE)
+_HTML_TAG_STRIP_RE = re.compile(r"<[^>]+>")
+_EX21_HEADER_NOISE_RE = re.compile(
+    r"^(?:exhibit\s+21|list\s+of\s+subsidiaries|subsidiaries\s+of|name\s+of\s+subsidiary|"
+    r"entity\s+name|jurisdiction\s+of\s+(?:incorporation|organization)|state\s+or\s+(?:other\s+)?jurisdiction|"
+    r"page\s+\d+|significant\s+subsidiaries|\*.*)$",
+    re.IGNORECASE,
+)
+_OFFSHORE_JURIS_RE = re.compile(
+    r"\b(?:cayman|british\s+virgin\s+islands|b\.?v\.?i\.?|bermuda|luxembourg|ireland|"
+    r"netherlands|singapore|jersey|guernsey|mauritius|cyprus|hong\s+kong|delaware)\b",
+    re.IGNORECASE,
+)
+
+
+def parse_exhibit_21_subsidiaries(raw_html: str) -> dict:
+    """Parse Exhibit 21 HTML/text into deduplicated entity rows and offshore/conduit counts."""
+    if not raw_html:
+        return {"available": False, "total_count": 0, "offshore_count": 0, "sample": []}
+
+    raw_rows = _EX21_ROW_SPLIT_RE.split(raw_html)
+    seen: set[str] = set()
+    entities: list[str] = []
+    offshore_count = 0
+
+    for chunk in raw_rows:
+        txt = html.unescape(_HTML_TAG_STRIP_RE.sub(" ", chunk))
+        txt = re.sub(r"\s+", " ", txt).strip(" |-–—:")
+        if len(txt) < 4 or len(txt) > 220:
+            continue
+        if re.fullmatch(r"[\d,.\-()%$]+", txt):
+            continue
+        if _EX21_HEADER_NOISE_RE.match(txt):
+            continue
+        key = txt.lower()
+        if key in seen:
+            continue
+        seen.add(key)
+        entities.append(txt)
+        if _OFFSHORE_JURIS_RE.search(txt):
+            offshore_count += 1
+
+    return {
+        "available": len(entities) > 0,
+        "total_count": len(entities),
+        "offshore_count": offshore_count,
+        "offshore_share": (offshore_count / len(entities)) if entities else 0.0,
+        "sample": entities[:8],
+    }
+
+
+def compare_exhibit_21(latest_ex21: dict | None, prior_ex21: dict | None) -> dict:
+    """Compare two consecutive 10-K Exhibit 21 subsidiary schedules for entity/offshore bloat."""
+    if not latest_ex21:
+        return {"available": False, "reason": "Latest Exhibit 21 subsidiary schedule unavailable."}
+
+    cur = parse_exhibit_21_subsidiaries(latest_ex21.get("raw_html") or "")
+    if not cur.get("available"):
+        return {"available": False, "reason": "Could not parse entities from latest Exhibit 21."}
+
+    prev = parse_exhibit_21_subsidiaries(prior_ex21.get("raw_html") or "") if prior_ex21 else None
+    delta_cnt = (cur["total_count"] - prev["total_count"]) if (prev and prev.get("available")) else None
+    delta_pct = (delta_cnt / prev["total_count"]) if (delta_cnt is not None and prev["total_count"] > 0) else None
+    offshore_delta = (cur["offshore_share"] - prev["offshore_share"]) if (prev and prev.get("available")) else None
+
+    bloat_flag = bool(
+        (delta_pct is not None and delta_pct >= 0.25 and (delta_cnt or 0) >= 5)
+        or (offshore_delta is not None and offshore_delta >= 0.08 and cur["offshore_count"] >= 3)
+    )
+
+    return {
+        "available": True,
+        "latest_filename": latest_ex21.get("filename"),
+        "prior_filename": (prior_ex21 or {}).get("filename"),
+        "latest_count": cur["total_count"],
+        "prior_count": prev["total_count"] if (prev and prev.get("available")) else None,
+        "delta_count": delta_cnt,
+        "delta_pct": delta_pct,
+        "offshore_latest": cur["offshore_count"],
+        "offshore_prior": prev["offshore_count"] if (prev and prev.get("available")) else None,
+        "offshore_share_latest": cur["offshore_share"],
+        "offshore_share_delta": offshore_delta,
+        "subsidiary_bloat_flag": bloat_flag,
+    }
+
+
+def _count_syllables(word: str) -> int:
+    w = re.sub(r"[^a-z]", "", word.lower())
+    if len(w) <= 3:
+        return 1
+    if w.endswith("e") and not w.endswith(("le", "ee", "ye")):
+        w = w[:-1]
+    groups = re.findall(r"[aeiouy]+", w)
+    return max(1, len(groups))
+
+
+def compute_gunning_fog(text: str, max_chars: int = 60000) -> float | None:
+    """Compute approximate Gunning Fog readability index on a bounded clean prose slice."""
+    sample = (text or "")[:max_chars]
+    sents = [s for s in re.split(r"[.!?]+", sample) if len(s.split()) >= 4]
+    if not sents:
+        return None
+    total_words = 0
+    complex_words = 0
+    for s in sents:
+        words = re.findall(r"[A-Za-z]+", s)
+        total_words += len(words)
+        for w in words:
+            if _count_syllables(w) >= 3:
+                complex_words += 1
+    if total_words < 50:
+        return None
+    avg_sent_len = total_words / len(sents)
+    pct_complex = (complex_words / total_words) * 100.0
+    return round(0.4 * (avg_sent_len + pct_complex), 2)
+
+
+_ASC606_PA_PAT = re.compile(
+    r"\b(?:principal\s+(?:versus|vs\.?|or)\s+agent|principal-versus-agent|gross\s+(?:versus|vs\.?|or)\s+net\s+(?:basis|revenue|presentation)|"
+    r"acts\s+as\s+(?:an\s+)?agent|acts\s+as\s+(?:a\s+)?principal)\b",
+    re.IGNORECASE,
+)
+_PRINCIPAL_RPT_PAT = re.compile(
+    r"\b(?:chief\s+executive|ceo|cfo|director|chairman|founder|brother|sister|spouse|father|mother|"
+    r"family\s+member|controlling\s+stockholder|majority\s+stockholder|owned\s+by|affiliated\s+with\s+our)\b",
+    re.IGNORECASE,
+)
+_RPT_BOILERPLATE_PAT = re.compile(
+    r"(?:\bincorporated\s+(?:herein\s+|therein\s+)?by\s+reference\b|definitive\s+proxy\s+statement|proxy\s+statement|"
+    r"director\s+independence|outside\s+director\s+compensation|non-employee\s+director|compensation\s+policy|"
+    r"amended\s+and\s+restated\b|\b10-K\s+\d{3}-\d+)",
+    re.IGNORECASE,
+)
+_RPT_ECONOMIC_CUE_PAT = re.compile(
+    r"(?:\$\d|\b(?:transaction|lease[ds]?|sublease|loan(?:ed|s)?|advance[ds]?|purchase[ds]?|sale[s]?|sold|"
+    r"service[s]?|consulting|royalt(?:y|ies)|payable|receivable|guarant(?:y|ee)|fees?|paid|reimburs|"
+    r"million|thousand|entity\s+owned)\b)",
+    re.IGNORECASE,
+)
+_POISON_PILL_PAT = re.compile(
+    r"\b(?:stockholder\s+rights\s+plan|shareholder\s+rights\s+plan|poison\s+pill)\b|"
+    r"(?:\b(?:acting\s+in\s+concert|synthetic\s+equity)\b.{0,180}\b(?:rights\s+agreement|beneficial\s+ownership|trigger)\b)",
+    re.IGNORECASE,
+)
+_POISON_HYPO_PAT = re.compile(
+    r"\b(?:could\s+adopt|may\s+adopt|does\s+not\s+currently\s+have|anti-?takeover\s+provisions\s+may)\b",
+    re.IGNORECASE,
+)
+_ITEM408_PAT = re.compile(
+    r"(?:Item\s+408|\bRule\s+10b5-1\s+(?:trading\s+)?arrangement)",
+    re.IGNORECASE,
+)
+
+
+def analyze_disclosure_quality_and_governance(
+    latest_text: str,
+    prior_text: str | None = None,
+    xbrl_tag_count: int | None = None,
+) -> dict:
+    """Assess Gunning Fog drift, ASC 606 Principal-vs-Agent exposure, Principal RPT, Poison Pills, and Item 408(a)."""
+    if not latest_text:
+        return {"available": False, "reason": "Empty 10-K text."}
+
+    fog_latest = compute_gunning_fog(latest_text)
+    fog_prior = compute_gunning_fog(prior_text) if prior_text else None
+    fog_delta = round(fog_latest - fog_prior, 2) if (fog_latest is not None and fog_prior is not None) else None
+    len_bloat = ((len(latest_text) - len(prior_text)) / len(prior_text)) if (prior_text and len(prior_text) > 0) else None
+    obfuscation_flag = bool((fog_delta is not None and fog_delta >= 1.5) or (len_bloat is not None and len_bloat >= 0.25))
+
+    secs_new = extract_10k_sections(latest_text)
+    secs_old = extract_10k_sections(prior_text) if prior_text else {}
+
+    # 1. ASC 606 Principal-vs-Agent (Gross vs Net Revenue)
+    rev_txt_new = secs_new.get("revenue_recognition") or latest_text[:250000]
+    rev_txt_old = secs_old.get("revenue_recognition") or (prior_text[:250000] if prior_text else "")
+    pa_hits_new = _extract_matching_sentences(rev_txt_new, _ASC606_PA_PAT, limit=2)
+    pa_detected_old = bool(rev_txt_old and _ASC606_PA_PAT.search(rev_txt_old))
+    pa_res = {
+        "detected": bool(pa_hits_new),
+        "newly_added_yoy": bool(pa_hits_new and prior_text and not pa_detected_old),
+        "snippets": pa_hits_new,
+    }
+
+    # 2. Principal vs Non-Principal Related-Party Transactions (suppressing Proxy-statement boilerplate)
+    rpt_txt = secs_new.get("related_party") or ""
+    if not rpt_txt:
+        m_rpt = re.search(r"\brelated[- ]party\s+transactions?\b", latest_text, re.IGNORECASE)
+        if m_rpt:
+            rpt_txt = latest_text[m_rpt.start(): min(len(latest_text), m_rpt.start() + 8000)]
+    principal_rpt_snips: list[str] = []
+    matched_terms: set[str] = set()
+    for sent in _split_sentences(rpt_txt, max_sentences=120):
+        if _RPT_BOILERPLATE_PAT.search(sent):
+            continue
+        pm = _PRINCIPAL_RPT_PAT.search(sent)
+        if pm and _RPT_ECONOMIC_CUE_PAT.search(sent):
+            matched_terms.add(pm.group(0).lower())
+            if len(principal_rpt_snips) < 3:
+                principal_rpt_snips.append(sent)
+
+    # 3. Anti-Activist Poison Pill / Acting-in-Concert Clauses
+    pill_snips: list[str] = []
+    for m in _POISON_PILL_PAT.finditer(latest_text):
+        lo = max(0, m.start() - 80)
+        hi = min(len(latest_text), m.end() + 140)
+        win = latest_text[lo:hi]
+        if _POISON_HYPO_PAT.search(win):
+            continue
+        pill_snips.append(f"...{win.strip()}...")
+        if len(pill_snips) >= 2:
+            break
+
+    # 4. SEC Item 408(a) Rule 10b5-1 Trading Arrangement Adoptions / Terminations
+    item408_snips: list[str] = []
+    adopted_cnt = 0
+    terminated_cnt = 0
+    modified_cnt = 0
+    for sent in _split_sentences(latest_text, max_sentences=1200):
+        if _ITEM408_PAT.search(sent):
+            low = sent.lower()
+            has_event = False
+            if re.search(r"\badopt(?:ed|ion)\b", low):
+                adopted_cnt += 1
+                has_event = True
+            if re.search(r"\bterminat(?:ed|ion)\b", low):
+                terminated_cnt += 1
+                has_event = True
+            if re.search(r"\bmodif(?:ied|ication)\b", low):
+                modified_cnt += 1
+                has_event = True
+            if has_event and len(item408_snips) < 3:
+                item408_snips.append(sent)
+
+    return {
+        "available": True,
+        "gunning_fog_latest": fog_latest,
+        "gunning_fog_prior": fog_prior,
+        "gunning_fog_delta": fog_delta,
+        "length_bloat_pct": len_bloat,
+        "xbrl_tag_count": xbrl_tag_count,
+        "obfuscation_drift_flag": obfuscation_flag,
+        "asc606_principal_agent": pa_res,
+        "principal_rpt_flag": bool(principal_rpt_snips),
+        "principal_rpt_terms": sorted(matched_terms),
+        "principal_rpt_snippets": principal_rpt_snips,
+        "poison_pill_flag": bool(pill_snips),
+        "poison_pill_snippets": pill_snips,
+        "item_408_flag": bool(terminated_cnt > 0 or modified_cnt > 0),
+        "item_408_counts": {
+            "adopted": adopted_cnt,
+            "terminated": terminated_cnt,
+            "modified": modified_cnt,
+        },
+        "item_408_snippets": item408_snips,
     }

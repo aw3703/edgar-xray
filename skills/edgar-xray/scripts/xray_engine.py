@@ -28,6 +28,7 @@ from edgar_client import (  # noqa: E402
     fetch_company_facts,
     fetch_dated_log_returns,
     fetch_earnings_release_exhibits,
+    fetch_exhibit_21,
     fetch_filing_text,
     fetch_market_quote,
     fetch_recent_form4_transactions,
@@ -36,13 +37,18 @@ from edgar_client import (  # noqa: E402
     resolve_entity,
 )
 from filing_diff import (  # noqa: E402
+    analyze_audit_report_signals,
+    analyze_disclosure_quality_and_governance,
     analyze_management_commentary,
+    compare_exhibit_21,
     compute_yoy_10k_diff,
     html_to_clean_text,
 )
 from interrogation import (  # noqa: E402
     build_interrogation_dossier,
+    build_interrogation_dossier_with_map,
     run_openai_compatible_audit,
+    unmask_blind_text,
 )
 from real_options import compute_real_options_analysis  # noqa: E402
 from sector_models import compute_sector_diagnostics  # noqa: E402
@@ -56,6 +62,7 @@ from value_engine import (  # noqa: E402
     analyze_ticker,
     compute_quant_diagnostics,
     compute_forensic_screen,
+    compute_intangible_capital_adjustment,
     compute_valuation_anchor,
     reformulate_statements,
 )
@@ -1954,21 +1961,36 @@ def compute_modern_earnings_management(
         "confirmatory_red_flags": confirmations,
     }
 
-    # (h) Workforce Headcount YoY Drop & Equity-Only Cash-Burn Financing Check
+    # (h) Workforce Overbuilding / Contraction Divergence & Equity-Only Cash-Burn Financing Check
     emp_t = t.get("employee_count")
     emp_t1 = t1.get("employee_count")
     emp_yoy = None
     emp_flag = False
+    emp_overbuild_flag = False
     rev_per_emp_t = None
     rev_per_emp_t1 = None
+    rev_per_emp_delta = None
     if emp_t is not None and emp_t1 is not None and emp_t1 >= 50:
         emp_yoy = (emp_t - emp_t1) / emp_t1
         rev_per_emp_t = _safe_div(rev_t, emp_t) if emp_t > 0 else None
         rev_per_emp_t1 = _safe_div(rev_t1, emp_t1) if emp_t1 > 0 else None
+        if rev_per_emp_t is not None and rev_per_emp_t1 and rev_per_emp_t1 > 0:
+            rev_per_emp_delta = (rev_per_emp_t - rev_per_emp_t1) / rev_per_emp_t1
         emp_flag = bool(emp_yoy <= -0.10 or (rev_g is not None and rev_g > 0.10 and emp_yoy <= -0.05))
+        emp_overbuild_flag = bool(
+            emp_yoy >= 0.15
+            and (
+                (rev_per_emp_delta is not None and rev_per_emp_delta < 0.0)
+                or (rev_g is not None and (emp_yoy - rev_g) >= 0.10)
+            )
+        )
         if emp_flag:
             active_flags.append(
                 f"Workforce Contraction Divergence: Headcount changed {emp_yoy:+.1%} ({emp_t1:,.0f} -> {emp_t:,.0f}) vs. Revenue {_fmt_pct(rev_g)}."
+            )
+        if emp_overbuild_flag:
+            active_flags.append(
+                f"Workforce Overbuilding Divergence: Headcount surged {emp_yoy:+.1%} ({emp_t1:,.0f} -> {emp_t:,.0f}) vs. Revenue {_fmt_pct(rev_g)} (Rev/Employee {_fmt_pct(rev_per_emp_delta)})."
             )
 
     eq_iss = t.get("equity_issuance") or 0.0
@@ -1987,11 +2009,13 @@ def compute_modern_earnings_management(
         "employee_yoy": emp_yoy,
         "rev_per_employee_latest": rev_per_emp_t,
         "rev_per_employee_prior": rev_per_emp_t1,
+        "rev_per_employee_delta": rev_per_emp_delta,
         "headcount_drop_flag": emp_flag,
+        "overbuilding_divergence_flag": emp_overbuild_flag,
         "equity_issuance": eq_iss,
         "debt_issuance": debt_iss,
         "equity_only_issuance_flag": equity_only_issuance_flag,
-        "flag": bool(emp_flag or equity_only_issuance_flag),
+        "flag": bool(emp_flag or emp_overbuild_flag or equity_only_issuance_flag),
     }
 
     return {
@@ -2005,6 +2029,76 @@ def compute_modern_earnings_management(
         "statistical_false_positive_context": fp_res,
         "workforce_and_financing": workforce_financing_res,
         "active_modern_flags": active_flags,
+    }
+
+
+def compute_attention_insider_signal(
+    form4_res: dict | None,
+    alt_data_res: dict | None,
+    quote: dict | None,
+) -> dict:
+    """Detect discretionary (non-10b5-1) Form 4 selling occurring alongside elevated retail/market attention."""
+    if not form4_res or form4_res.get("skipped"):
+        return {"available": False, "reason": "Form 4 insider scan skipped or unavailable."}
+
+    disc_cnt = int(form4_res.get("discretionary_sells_count") or 0)
+    disc_usd = float(form4_res.get("discretionary_sells_usd") or 0.0)
+    disc_c_usd = float(form4_res.get("discretionary_c_suite_sells_usd") or 0.0)
+    disc_flag = bool(form4_res.get("discretionary_selling_flag"))
+    buys_usd = float(form4_res.get("open_market_buys_usd") or 0.0)
+
+    sigs = (alt_data_res or {}).get("signals") or {}
+    attention_drivers: list[str] = []
+
+    wiki = sigs.get("wikipedia_attention") or {}
+    if wiki.get("available"):
+        w_mom = wiki.get("yoy_pct") if wiki.get("yoy_pct") is not None else wiki.get("qoq_pct")
+        if w_mom is not None and w_mom >= 0.25:
+            attention_drivers.append(f"Wikipedia Pageviews Surge ({w_mom:+.1%})")
+
+    hn = sigs.get("hn_mindshare") or {}
+    if hn.get("available"):
+        h_mom = hn.get("yoy_pct") if hn.get("yoy_pct") is not None else hn.get("qoq_pct")
+        if h_mom is not None and h_mom >= 0.30:
+            attention_drivers.append(f"Developer Mindshare Surge ({h_mom:+.1%})")
+
+    pct_hi = (quote or {}).get("pct_from_52w_high")
+    six_m_vol = (quote or {}).get("six_month_vol")
+    if pct_hi is not None and pct_hi >= -0.10 and six_m_vol is not None and six_m_vol >= 0.45:
+        attention_drivers.append(f"Near 52w High ({pct_hi:+.1%}) w/ Elevated 6M Vol ({six_m_vol:.1%})")
+
+    attention_elevated = bool(attention_drivers)
+    attn_timed_flag = bool(disc_flag and attention_elevated and buys_usd == 0.0)
+    score = (
+        (1 if disc_cnt >= 2 else 0)
+        + (1 if (disc_usd >= 5_000_000.0 or disc_c_usd >= 2_000_000.0) else 0)
+        + (1 if attention_elevated else 0)
+    )
+    if attn_timed_flag:
+        regime = "ATTENTION_TIMED_DISCRETIONARY_SELLING"
+    elif disc_flag:
+        regime = "DISCRETIONARY_SELLING"
+    elif (form4_res.get("open_market_sells_count") or 0) > 0:
+        regime = "PLANNED_OR_LOW_SELLING"
+    else:
+        regime = "NEUTRAL"
+
+    note = f"{disc_cnt} non-10b5-1 sells ({_fmt_money(disc_usd)}, C-suite {_fmt_money(disc_c_usd)})"
+    if attention_drivers:
+        note += f" into {', '.join(attention_drivers)}"
+
+    return {
+        "available": True,
+        "discretionary_sells_count": disc_cnt,
+        "discretionary_sells_usd": disc_usd,
+        "discretionary_c_suite_sells_usd": disc_c_usd,
+        "discretionary_selling_flag": disc_flag,
+        "attention_elevated": attention_elevated,
+        "attention_drivers": attention_drivers,
+        "attention_timed_selling_flag": attn_timed_flag,
+        "score": score,
+        "regime": regime,
+        "note": note,
     }
 
 
@@ -2109,6 +2203,15 @@ def run_xray_analysis(
         quote,
         is_financial_sector=metadata["is_financial_sector"],
     )
+    intangible_cap = compute_intangible_capital_adjustment(
+        annual,
+        ref_objs,
+        valuation,
+        is_financial_sector=metadata["is_financial_sector"],
+    )
+    xbrl_tag_count = sum(
+        len(ns_dict) for ns_dict in (company_facts.get("facts") or {}).values() if isinstance(ns_dict, dict)
+    )
 
     base_res = {
         "metadata": metadata,
@@ -2121,6 +2224,8 @@ def run_xray_analysis(
         "q4_seasonality": extracted.get("q4_seasonality"),
         "reformulated": ref_dicts,
         "valuation": valuation,
+        "intangible_capital": intangible_cap,
+        "xbrl_tag_count": xbrl_tag_count,
         "forensic": forensic,
         "quant_diagnostics": quant,
         "sec_events": sec_events,
@@ -2217,7 +2322,12 @@ def run_xray_analysis(
         option_prob=option_prob,
     )
 
+    attention_insider_res = compute_attention_insider_signal(form4_res, alt_data_res, quote)
+
     filing_diff_res: dict = {"available": False, "reason": "Skipped (--diff-10k not enabled)."}
+    audit_report_sig: dict = {"available": False, "reason": "Skipped (--diff-10k not enabled)."}
+    ex21_diff_res: dict = {"available": False, "reason": "Skipped (--diff-10k not enabled)."}
+    disclosure_q_res: dict = {"available": False, "reason": "Skipped (--diff-10k not enabled)."}
     commentary_res: dict = {"available": False, "reason": "Skipped (--diff-10k not enabled)."}
     if diff_10k and not skip_10k:
         filings_2y = sec_events.get("recent_annual_filings") or []
@@ -2237,29 +2347,63 @@ def run_xray_analysis(
                     use_cache=use_cache,
                     cache_dir=cache_dir,
                 )
+                clean_new = html_to_clean_text(raw_new)
+                clean_old = html_to_clean_text(raw_old)
                 filing_diff_res = compute_yoy_10k_diff(
-                    html_to_clean_text(raw_new),
-                    html_to_clean_text(raw_old),
+                    clean_new,
+                    clean_old,
                     latest_meta=filings_2y[0],
                     prior_meta=filings_2y[1],
                 )
+                audit_report_sig = analyze_audit_report_signals(clean_new, clean_old)
+                disclosure_q_res = analyze_disclosure_quality_and_governance(
+                    clean_new, clean_old, xbrl_tag_count=xbrl_tag_count
+                )
+                ex21_new = fetch_exhibit_21(
+                    metadata["cik_int"], filings_2y[0], use_cache=use_cache, cache_dir=cache_dir
+                )
+                ex21_old = fetch_exhibit_21(
+                    metadata["cik_int"], filings_2y[1], use_cache=use_cache, cache_dir=cache_dir
+                )
+                ex21_diff_res = compare_exhibit_21(ex21_new, ex21_old)
             except Exception as exc:
                 filing_diff_res = {"available": False, "reason": f"2-year 10-K diff failed: {exc}"}
+        elif len(filings_2y) >= 1 and filings_2y[0].get("primary_document"):
+            filing_diff_res = {"available": False, "reason": "Fewer than 2 annual 10-K/20-F filings in submissions."}
+            try:
+                raw_new = fetch_filing_text(
+                    metadata["cik_int"],
+                    filings_2y[0]["accession"],
+                    filings_2y[0]["primary_document"],
+                    use_cache=use_cache,
+                    cache_dir=cache_dir,
+                )
+                clean_new = html_to_clean_text(raw_new)
+                audit_report_sig = analyze_audit_report_signals(clean_new, None)
+                disclosure_q_res = analyze_disclosure_quality_and_governance(
+                    clean_new, None, xbrl_tag_count=xbrl_tag_count
+                )
+                ex21_new = fetch_exhibit_21(
+                    metadata["cik_int"], filings_2y[0], use_cache=use_cache, cache_dir=cache_dir
+                )
+                ex21_diff_res = compare_exhibit_21(ex21_new, None)
+            except Exception:
+                pass
         else:
             filing_diff_res = {"available": False, "reason": "Fewer than 2 annual 10-K/20-F filings in submissions."}
 
         e8ks = sec_events.get("recent_earnings_8ks") or []
-        exhibits = (
-            fetch_earnings_release_exhibits(
-                metadata["cik_int"],
-                e8ks[0],
-                use_cache=use_cache,
-                cache_dir=cache_dir,
-                max_exhibits=2,
+        exhibits: list[dict] = []
+        for idx_e, e8k in enumerate(e8ks[:3]):
+            exhibits.extend(
+                fetch_earnings_release_exhibits(
+                    metadata["cik_int"],
+                    e8k,
+                    use_cache=use_cache,
+                    cache_dir=cache_dir,
+                    max_exhibits=2 if idx_e == 0 else 1,
+                )
             )
-            if e8ks
-            else []
-        )
         core_snapshot = {
             "reformulated": ref_dicts,
             "forensic": forensic,
@@ -2309,9 +2453,13 @@ def run_xray_analysis(
             "benford_analysis": benford_res,
             "modern_earnings_management": modern_res,
             "filing_10k_audit": audit_10k_res,
+            "audit_report_signals": audit_report_sig,
+            "exhibit_21_diff": ex21_diff_res,
+            "disclosure_quality": disclosure_q_res,
             "filing_diff": filing_diff_res,
             "management_commentary": commentary_res,
             "form4_insiders": form4_res,
+            "attention_insider_signal": attention_insider_res,
             "alt_data": alt_data_res,
             "peer_benchmark": peer_res,
             "short_risk_playbook": playbook,
@@ -2391,6 +2539,7 @@ def run_watchlist_screen(
     max_loss_bps: float = 100.0,
     deep: bool = False,
     skip_quote: bool = False,
+    sort_by: str = "priority",
     use_cache: bool = True,
     cache_dir: Path | None = DEFAULT_CACHE_DIR,
 ) -> dict:
@@ -2463,6 +2612,14 @@ def run_watchlist_screen(
 
             quant_w = core.get("quant_diagnostics") or {}
             pio_w = (quant_w.get("piotroski_f_score") or {}).get("score")
+            adtv_val = q.get("adtv_20d_usd")
+            if adtv_val and adtv_val > 0:
+                sigma_d = (v6 / math.sqrt(252.0)) if (v6 and v6 > 0) else 0.02
+                est_10m_impact_bps = round(10000.0 * (0.0005 + 0.50 * sigma_d * math.sqrt(10_000_000.0 / adtv_val)), 1)
+                impl_score = round(max(0.0, priority_score) / (1.0 + est_10m_impact_bps / 50.0), 3)
+            else:
+                est_10m_impact_bps = None
+                impl_score = round(priority_score, 3)
             rows.append(
                 {
                     "ticker": norm_t,
@@ -2479,26 +2636,30 @@ def run_watchlist_screen(
                     "silent_restatements": silent_revisions,
                     "gov_144_alerts": gov_alerts,
                     "six_month_vol": v6,
-                    "adtv_20d_usd": q.get("adtv_20d_usd"),
+                    "adtv_20d_usd": adtv_val,
+                    "est_10m_impact_bps": est_10m_impact_bps,
                     "max_short_nav": (srp.get("volatility_sizing") or {}).get("max_position_size_nav"),
                     "mob_regime": srp.get("crowd_mob_regime"),
                     "priority_score": round(priority_score, 3),
+                    "implementable_score": impl_score,
                 }
             )
         except Exception as exc:
-            rows.append({"ticker": t, "error": str(exc), "priority_score": -1.0})
+            rows.append({"ticker": t, "error": str(exc), "priority_score": -1.0, "implementable_score": -1.0})
 
     rp_weights = compute_risk_parity_weights(vols)
     for r in rows:
         if "error" not in r:
             r["risk_parity_wt"] = rp_weights.get(r["ticker"])
 
-    rows.sort(key=lambda r: r.get("priority_score", -1.0), reverse=True)
+    sort_key = "implementable_score" if sort_by == "implementable" else "priority_score"
+    rows.sort(key=lambda r: r.get(sort_key, -1.0), reverse=True)
     corr_res = compute_correlation_matrix(return_series) if len(return_series) >= 2 else None
 
     return {
         "tickers_requested": clean_tickers,
         "deep_mode": deep,
+        "sort_by": sort_by,
         "rows": rows,
         "risk_parity_weights": rp_weights,
         "correlation": corr_res,
@@ -2510,25 +2671,25 @@ def format_watchlist_markdown(wl: dict) -> str:
     lines: list[str] = []
     lines.append("# EDGAR X-Ray Multi-Ticker Watchlist & Correlation Screen")
     lines.append(
-        f"- **Tickers Audited**: `{len(wl['rows'])}` | **Deep Filing Mode (`10-K/Form 4`)**: `{'On' if wl['deep_mode'] else 'Off (fast XBRL/Quote screen)'}`"
+        f"- **Tickers Audited**: `{len(wl['rows'])}` | **Sort Basis**: `{wl.get('sort_by', 'priority')}` | **Deep Filing Mode (`10-K/Form 4`)**: `{'On' if wl['deep_mode'] else 'Off (fast XBRL/Quote screen)'}`"
     )
     lines.append("\n## 1. Ranked Anomaly & Risk Scorecard")
     lines.append(
-        "| Rank | Ticker | Ent P/E | `g_imp` | Spec% | P-F | Q-Score | S-Score | M-Score | F-Score | ModFlags | Restatements | Gov/144 | 6M Vol | 20d ADTV | MaxShort% | RP Wt% | Mob Regime |"
+        "| Rank | Ticker | Ent P/E | `g_imp` | Spec% | P-F | Q-Score | S-Score | M-Score | F-Score | ModFlags | Restatements | Gov/144 | 6M Vol | 20d ADTV | $10M Imp(bps) | ImplScore | MaxShort% | RP Wt% | Mob Regime |"
     )
     lines.append(
-        "| ---: | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :--- |"
+        "| ---: | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :--- |"
     )
     for idx, r in enumerate(wl["rows"], start=1):
         if "error" in r:
-            lines.append(f"| {idx} | {r['ticker']} | Error: {r['error']} | | | | | | | | | | | | | | | |")
+            lines.append(f"| {idx} | {r['ticker']} | Error: {r['error']} | | | | | | | | | | | | | | | | | |")
             continue
         pf_str = f"{r['piotroski_f']}/9" if r.get("piotroski_f") is not None else "N/A"
         lines.append(
             f"| {idx} | **{r['ticker']}** | {_fmt_num(r['ent_p_e'])}x | {_fmt_pct(r['g_implied'])} | {_fmt_pct(r['spec_pct'])} | {pf_str} | "
             f"{_fmt_pct(r['q_score'], 2)} | {_fmt_num(r['s_score'])} | {_fmt_num(r['m_score'])} | {_fmt_num(r['f_score'])} | "
             f"{r['modern_flags']} | {r['silent_restatements']} | {r['gov_144_alerts']} | {_fmt_pct(r['six_month_vol'])} | "
-            f"{_fmt_money(r['adtv_20d_usd'])} | {_fmt_pct(r['max_short_nav'])} | {_fmt_pct(r['risk_parity_wt'])} | `{r['mob_regime']}` |"
+            f"{_fmt_money(r['adtv_20d_usd'])} | {_fmt_num(r.get('est_10m_impact_bps'), 1)} | {_fmt_num(r.get('implementable_score'), 2)} | {_fmt_pct(r['max_short_nav'])} | {_fmt_pct(r['risk_parity_wt'])} | `{r['mob_regime']}` |"
         )
 
     corr = wl.get("correlation")
@@ -2669,6 +2830,14 @@ def format_xray_markdown(payload: dict) -> str:
     if latest_ref_x.get("fcf_regime"):
         extra_id_parts.append(f"FCF Regime: `{latest_ref_x['fcf_regime']}`")
     lines.append(f"- **Identity & Cash Classification Audit**: {' | '.join(extra_id_parts)}")
+    ic = core.get("intangible_capital") or {}
+    if ic.get("available"):
+        ps_part = f" (`{_fmt_ps(ic['b_int_per_share'])}/sh`)" if ic.get("b_int_per_share") is not None else ""
+        pb_part = f" | `P/B_int = {_fmt_num(ic.get('p_b_int'))}x`" if ic.get("p_b_int") is not None else ""
+        dist_tag = " **[GAAP BOOK DISTORTION]**" if ic.get("gaap_book_distortion_flag") else ""
+        lines.append(
+            f"- **Off-Balance Intangible Capital (`K_know + K_org`)**: Total `{_fmt_money(ic['total_intangible_capital'])}` (`Knowledge = {_fmt_money(ic['knowledge_capital'])}`, `Org = {_fmt_money(ic['organization_capital'])}`) | **`B_int = {_fmt_money(ic.get('b_int'))}`**{ps_part}{pb_part} | `Intang% = {_fmt_pct(ic.get('intangible_share_of_adj_book'))}` | `RNOA_int = {_fmt_pct(ic.get('rnoa_int'))}`{dist_tag}"
+        )
 
     # 2. Institutional Quantitative Diagnostics
     if quant.get("available"):
@@ -2916,12 +3085,13 @@ def format_xray_markdown(payload: dict) -> str:
             )
         if wff.get("available"):
             emp_str = (
-                f"Headcount `{wff['employee_count_prior']:,.0f}` -> `{wff['employee_count_latest']:,.0f}` (`{_fmt_pct(wff['employee_yoy'])}`)"
+                f"Headcount `{wff['employee_count_prior']:,.0f}` -> `{wff['employee_count_latest']:,.0f}` (`{_fmt_pct(wff['employee_yoy'])}`, Rev/Emp `{_fmt_pct(wff.get('rev_per_employee_delta'))}`)"
                 if wff.get("employee_yoy") is not None
                 else "Headcount N/A"
             )
+            ob_tag = " **[OVERBUILDING]**" if wff.get("overbuilding_divergence_flag") else ""
             lines.append(
-                f"- **Workforce & Financing Mix**: {emp_str} | Equity Issuance `{_fmt_money(wff.get('equity_issuance'))}` vs Debt Issuance `{_fmt_money(wff.get('debt_issuance'))}` (Equity-Only Burn: `{'YES' if wff.get('equity_only_issuance_flag') else 'No'}`)"
+                f"- **Workforce & Financing Mix**: {emp_str}{ob_tag} | Equity Issuance `{_fmt_money(wff.get('equity_issuance'))}` vs Debt Issuance `{_fmt_money(wff.get('debt_issuance'))}` (Equity-Only Burn: `{'YES' if wff.get('equity_only_issuance_flag') else 'No'}`)"
             )
         if q4h.get("available") and q4s.get("available"):
             q4_tag = "**[Q4 HOCKEY-STICK FLAG]** " if q4s.get("hockey_stick_flag") else ""
@@ -3018,6 +3188,11 @@ def format_xray_markdown(payload: dict) -> str:
     if comm.get("available"):
         lines.append("\n### 8-K Item 2.02 Earnings Release & Transcript Cross-Check")
         lines.append(f"- **Sources**: {'; '.join(comm.get('sources') or [])}")
+        ngp = comm.get("nongaap_persistence") or {}
+        if ngp.get("persistent_categories"):
+            lines.append(
+                f"- **Multi-Quarter Non-GAAP Persistence (`{ngp.get('filings_checked', 0)}` releases)**: Recurring exclusions -> {', '.join(ngp['persistent_categories'])}"
+            )
         for rc in comm.get("reality_cross_checks", []):
             lines.append(f"- **Reality Cross-Check**: {rc}")
         for s in comm.get("non_gaap_excerpts", [])[:3]:
@@ -3026,6 +3201,29 @@ def format_xray_markdown(payload: dict) -> str:
             lines.append(f"  - `[Guidance / Demand]` {s}")
         for s in comm.get("qa_excerpts", [])[:3]:
             lines.append(f"  - `[Q&A Cue]` {s}")
+
+    audit_sig = pro.get("audit_report_signals") or {}
+    ex21_diff = pro.get("exhibit_21_diff") or {}
+    disc_q = pro.get("disclosure_quality") or {}
+    if any(d.get("available") for d in (audit_sig, ex21_diff, disc_q)):
+        lines.append("\n### PCAOB CAMs, Exhibit 21 Entities & Disclosure Quality")
+        if audit_sig.get("available"):
+            cam_tag = " **[NEW HIGH-RISK CAM]**" if audit_sig.get("new_high_risk_cam_flag") else ""
+            re_tag = " **[PREDECESSOR RE-AUDIT]**" if audit_sig.get("re_audit_flag") else ""
+            lines.append(
+                f"- **Auditor CAMs & Re-Audit**: Latest Themes `{', '.join(audit_sig.get('cam_latest_themes') or []) or 'None'}` | New YoY `{', '.join(audit_sig.get('new_cam_themes') or []) or 'None'}`{cam_tag}{re_tag}"
+            )
+        if ex21_diff.get("available"):
+            bloat_tag = " **[SUBSIDIARY BLOAT]**" if ex21_diff.get("subsidiary_bloat_flag") else ""
+            delta_s = f"{ex21_diff['delta_count']:+d}" if ex21_diff.get("delta_count") is not None else "N/A"
+            lines.append(
+                f"- **Exhibit 21 Subsidiary Footprint**: Total `{ex21_diff.get('latest_count', 0)}` (YoY `{delta_s}`) | Offshore/Conduit `{ex21_diff.get('offshore_latest', 0)}` (`{_fmt_pct(ex21_diff.get('offshore_share_latest'))}`){bloat_tag}"
+            )
+        if disc_q.get("available"):
+            pa_inf = disc_q.get("asc606_principal_agent") or {}
+            lines.append(
+                f"- **Disclosure & Governance Checks**: Fog `{_fmt_num(disc_q.get('gunning_fog_latest'), 1)}` (`{_fmt_num(disc_q.get('gunning_fog_delta'), 1)}` YoY) | 10-K Bloat `{_fmt_pct(disc_q.get('length_bloat_pct'))}` | XBRL Tags `{disc_q.get('xbrl_tag_count') or 'N/A'}` | ASC 606 P-vs-A `{bool(pa_inf.get('detected'))}` | Principal RPT `{bool(disc_q.get('principal_rpt_flag'))}` | Poison Pill `{bool(disc_q.get('poison_pill_flag'))}` | Item 408(a) Alert `{bool(disc_q.get('item_408_flag'))}`"
+            )
 
     # 7. Form 4 Insiders & Real Public Alt-Data Signals
     lines.append("\n## 7. Form 4 Insiders & Public Alt-Data Verification")
@@ -3036,6 +3234,14 @@ def format_xray_markdown(payload: dict) -> str:
         lines.append(
             f"- **Form 4 Summary (`{f4['filings_scanned']}` XMLs)**: Open-Market Buys = `{f4['open_market_buys_count']}` (`{_fmt_money(f4['open_market_buys_usd'])}`) | Open-Market Sells = `{f4['open_market_sells_count']}` (`{_fmt_money(f4['open_market_sells_usd'])}`) across `{len(f4['distinct_sellers'])}` sellers (`{p10b5}` 10b5-1)"
         )
+        lines.append(
+            f"- **Discretionary (Non-10b5-1) Sells**: `{f4.get('discretionary_sells_count', 0)}` sales (`{_fmt_money(f4.get('discretionary_sells_usd'))}`, C-suite `{_fmt_money(f4.get('discretionary_c_suite_sells_usd'))}`) | Discretionary Flag: `{'TRIGGERED' if f4.get('discretionary_selling_flag') else 'No'}`"
+        )
+        attn_sig = pro.get("attention_insider_signal") or {}
+        if attn_sig.get("available"):
+            lines.append(
+                f"- **Attention-Timed Insider Signal**: `{attn_sig['regime']}` (Score `{attn_sig['score']}/3`) — {attn_sig['note']}"
+            )
         if f4.get("c_suite_sellers"):
             lines.append(
                 f"- **C-Suite Sellers**: `{', '.join(f4['c_suite_sellers'])}` (`{_fmt_money(f4['c_suite_sells_usd'])}`) | **Cluster-Selling Flag**: `{'TRIGGERED' if f4.get('cluster_selling_flag') else 'No'}`"
@@ -3186,6 +3392,8 @@ def main() -> int:
     parser.add_argument("--option-vol", type=float, default=0.50, help="Real-option annualized volatility sigma (default 0.50)")
     parser.add_argument("--option-prob", type=float, default=1.0, help="Real-option rNPV success probability in [0,1] (default 1.0)")
     parser.add_argument("--dossier", action="store_true", help="Emit bounded Forensic Interrogation Dossier for frontier AI models (implies --diff-10k)")
+    parser.add_argument("--blind-mode", action="store_true", help="Anonymize ticker, legal name, CIK, and insider names in Dossier to prevent memorization bias")
+    parser.add_argument("--sort-by", choices=["priority", "implementable"], default="priority", help="Watchlist ranking metric: raw anomaly priority or transaction-cost-adjusted implementable score")
     parser.add_argument("--dossier-out", default=None, help="File path (single ticker) or directory (watchlist --interrogate-top) to save dossier(s)")
     parser.add_argument("--interrogate-top", type=int, default=0, help="In --watchlist mode, build deep 2Y 10-K Interrogation Dossiers for Top N flagged tickers")
     parser.add_argument("--llm-audit", action="store_true", help="Opt-in unattended interrogation via OpenAI-compatible API (requires OPENAI_API_KEY)")
@@ -3211,6 +3419,7 @@ def main() -> int:
             max_loss_bps=args.max_loss_bps,
             deep=args.deep_watchlist,
             skip_quote=args.no_quote,
+            sort_by=args.sort_by,
             use_cache=not args.no_cache,
             cache_dir=DEFAULT_CACHE_DIR,
         )
@@ -3241,16 +3450,21 @@ def main() -> int:
                     use_cache=not args.no_cache,
                     cache_dir=DEFAULT_CACHE_DIR,
                 )
-                d_md = build_interrogation_dossier(
+                d_md, r_map = build_interrogation_dossier_with_map(
                     deep_payload,
                     deep_payload["pro"].get("filing_diff"),
                     deep_payload["pro"].get("management_commentary"),
+                    blind_mode=args.blind_mode,
                 )
                 if out_dir:
                     (out_dir / f"{tk_top}_dossier.md").write_text(d_md, encoding="utf-8")
                 entry = {"ticker": tk_top, "priority_score": r["priority_score"], "dossier_markdown": d_md}
                 if args.llm_audit:
-                    entry["llm_audit"] = run_openai_compatible_audit(d_md, model=args.llm_model)
+                    audit_entry = run_openai_compatible_audit(d_md, model=args.llm_model)
+                    if args.blind_mode and audit_entry.get("analysis_markdown"):
+                        audit_entry["analysis_markdown_blind"] = audit_entry["analysis_markdown"]
+                        audit_entry["analysis_markdown"] = unmask_blind_text(audit_entry["analysis_markdown"], r_map)
+                    entry["llm_audit"] = audit_entry
                 top_dossiers.append(entry)
             wl_res["top_interrogations"] = top_dossiers
 
@@ -3300,12 +3514,14 @@ def main() -> int:
         cache_dir=DEFAULT_CACHE_DIR,
     )
     dossier_md = None
+    redaction_map = None
     audit_res = None
     if args.dossier or args.llm_audit or args.dossier_out:
-        dossier_md = build_interrogation_dossier(
+        dossier_md, redaction_map = build_interrogation_dossier_with_map(
             payload,
             payload["pro"].get("filing_diff"),
             payload["pro"].get("management_commentary"),
+            blind_mode=args.blind_mode,
         )
         if args.dossier_out:
             out_p = Path(args.dossier_out).expanduser()
@@ -3314,6 +3530,9 @@ def main() -> int:
         payload["interrogation_dossier"] = dossier_md
     if args.llm_audit and dossier_md is not None:
         audit_res = run_openai_compatible_audit(dossier_md, model=args.llm_model)
+        if args.blind_mode and audit_res.get("analysis_markdown"):
+            audit_res["analysis_markdown_blind"] = audit_res["analysis_markdown"]
+            audit_res["analysis_markdown"] = unmask_blind_text(audit_res["analysis_markdown"], redaction_map)
         payload["llm_audit"] = audit_res
 
     if args.format == "json":

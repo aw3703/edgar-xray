@@ -1591,7 +1591,7 @@ def extract_sec_events(submissions: dict, lookback_days: int = 1095) -> dict:
                 }
             )
         elif f_upper == "8-K":
-            if "2.02" in item_tokens and len(recent_earnings_8ks) < 2:
+            if "2.02" in item_tokens and len(recent_earnings_8ks) < 4:
                 recent_earnings_8ks.append(
                     {
                         "form": f_upper,
@@ -1777,6 +1777,63 @@ def fetch_earnings_release_exhibits(
     return out
 
 
+def fetch_exhibit_21(
+    cik_int: int,
+    filing_meta: dict,
+    use_cache: bool = True,
+    cache_dir: Path | None = DEFAULT_CACHE_DIR,
+) -> dict | None:
+    """Fetch Exhibit 21 subsidiary list HTML/text from a 10-K/20-F accession directory safely."""
+    acc = (filing_meta or {}).get("accession")
+    if not acc:
+        return None
+    try:
+        items = fetch_filing_index(cik_int, acc, use_cache=use_cache, cache_dir=cache_dir)
+    except Exception:
+        return None
+
+    primary_doc = str(filing_meta.get("primary_document") or "").split("/")[-1].lower()
+    ex21_pat = re.compile(r"(?:^|[^0-9])(?:ex|exhibit)[-_.]?21(?:[-_.]\d|[12](?=\D|$)|(?=\D|$))|subsidiar", re.IGNORECASE)
+    r_report_pat = re.compile(r"^r\d+\.htm", re.IGNORECASE)
+
+    candidates: list[tuple[int, str]] = []
+    for item in items:
+        name = str(item.get("name") or "")
+        low = name.lower()
+        if not low.endswith((".htm", ".html", ".txt")):
+            continue
+        if low == primary_doc or "index" in low or r_report_pat.match(low):
+            continue
+        if any(skip in low for skip in ("financial_report", "metalinks", "filingsummary", "header")):
+            continue
+        if not ex21_pat.search(low):
+            continue
+        try:
+            size_val = int(str(item.get("size") or "0") or "0")
+        except ValueError:
+            size_val = 0
+        if size_val > 3_000_000:
+            continue
+        candidates.append((-size_val, name))
+
+    if not candidates:
+        return None
+    candidates.sort()
+    fname = candidates[0][1]
+    try:
+        raw_html = fetch_filing_text(
+            cik_int, acc, fname, use_cache=use_cache, cache_dir=cache_dir
+        )
+    except Exception:
+        return None
+    return {
+        "filename": fname,
+        "filing_date": filing_meta.get("filing_date"),
+        "accession": acc,
+        "raw_html": raw_html,
+    }
+
+
 def fetch_recent_form4_transactions(
     submissions: dict,
     cik_int: int,
@@ -1871,6 +1928,12 @@ def fetch_recent_form4_transactions(
     total_sell_usd = sum(t["usd_value"] for t in sells)
     cluster_selling = len(distinct_sellers) >= 3 and total_buy_usd == 0.0
 
+    discretionary_sells = [t for t in sells if not t["is_10b5_1"]]
+    discretionary_exec_sells = [t for t in exec_sells if not t["is_10b5_1"]]
+    disc_sellers = sorted({t["owner"] for t in discretionary_sells})
+    disc_usd = sum(t["usd_value"] for t in discretionary_sells)
+    disc_flag = bool(disc_usd >= 5_000_000.0 or (len(disc_sellers) >= 2 and total_buy_usd == 0.0))
+
     return {
         "filings_scanned": parsed_filings,
         "lookback_days": lookback_days,
@@ -1889,6 +1952,11 @@ def fetch_recent_form4_transactions(
             else None
         ),
         "cluster_selling_flag": cluster_selling,
+        "discretionary_sells_count": len(discretionary_sells),
+        "discretionary_sells_usd": disc_usd,
+        "discretionary_c_suite_sells_usd": sum(t["usd_value"] for t in discretionary_exec_sells),
+        "discretionary_sellers": disc_sellers,
+        "discretionary_selling_flag": disc_flag,
         "top_sells": sorted(sells, key=lambda x: x["usd_value"], reverse=True)[:8],
         "top_buys": sorted(buys, key=lambda x: x["usd_value"], reverse=True)[:5],
     }

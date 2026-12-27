@@ -1540,6 +1540,102 @@ def compute_quant_diagnostics(
     }
 
 
+def compute_intangible_capital_adjustment(
+    annual: list[dict],
+    ref_rows: list[ReformulatedYear],
+    valuation: dict,
+    is_financial_sector: bool = False,
+) -> dict:
+    """Estimate off-balance-sheet Knowledge Capital (R&D) and Organization Capital (30% SG&A) via Perpetual Inventory."""
+    if is_financial_sector:
+        return {"available": False, "reason": "Excluded for Financial Sector (SIC 6000-6999)."}
+    if not annual or not ref_rows:
+        return {"available": False, "reason": "Insufficient annual records."}
+
+    delta_rd = 0.20
+    delta_org = 0.20
+    g_init = 0.08
+    gamma_sga = 0.30
+
+    k_know: float | None = None
+    k_org: float | None = None
+    k_know_prev = 0.0
+    k_org_prev = 0.0
+
+    for r in annual:
+        rd = max(0.0, float(r.get("rd_expense") or 0.0))
+        sga = max(0.0, float(r.get("sga_expense") or 0.0))
+        if k_know is None:
+            if rd > 0.0:
+                k_know = rd / (delta_rd + g_init)
+                k_know_prev = k_know
+        else:
+            k_know_prev = k_know
+            k_know = (1.0 - delta_rd) * k_know + rd
+        if k_org is None:
+            if sga > 0.0:
+                k_org = (gamma_sga * sga) / (delta_org + g_init)
+                k_org_prev = k_org
+        else:
+            k_org_prev = k_org
+            k_org = (1.0 - delta_org) * k_org + gamma_sga * sga
+
+    if k_know is None and k_org is None:
+        return {"available": False, "reason": "Missing both R&D and SG&A expenses for intangible capitalization."}
+
+    k_know_val = k_know or 0.0
+    k_org_val = k_org or 0.0
+    k_int_curr = k_know_val + k_org_val
+    k_int_prev = k_know_prev + k_org_prev
+    delta_k_int = k_int_curr - k_int_prev
+
+    rt = ref_rows[-1]
+    rt1 = ref_rows[-2] if len(ref_rows) >= 2 else None
+    b_int = rt.cse + k_int_curr
+
+    shares = (
+        valuation.get("shares_outstanding")
+        if valuation.get("available")
+        else (annual[-1].get("shares_diluted") or annual[-1].get("shares_outstanding_bs"))
+    )
+    mkt_cap = valuation.get("market_cap") if valuation.get("available") else None
+    p_b = valuation.get("p_b") if valuation.get("available") else None
+
+    b_int_ps = _safe_div(b_int, shares) if (shares and shares > 0) else None
+    p_b_int = _safe_div(mkt_cap, b_int) if (mkt_cap and b_int > 0) else None
+    int_share = _safe_div(k_int_curr, b_int) if b_int > 0 else None
+
+    noa_int_curr = rt.noa + k_int_curr
+    noa_int_prev = (rt1.noa + k_int_prev) if rt1 is not None else noa_int_curr
+    avg_noa_int = 0.5 * (noa_int_curr + noa_int_prev)
+    oi_int = rt.oi + (1.0 - rt.effective_tax_rate) * delta_k_int
+    rnoa_int = _safe_div(oi_int, avg_noa_int) if avg_noa_int > 0 else None
+
+    distortion_flag = bool(
+        p_b is not None
+        and p_b_int is not None
+        and p_b > 2.0 * p_b_int
+        and int_share is not None
+        and int_share > 0.35
+    )
+
+    return {
+        "available": True,
+        "knowledge_capital": k_know_val,
+        "organization_capital": k_org_val,
+        "total_intangible_capital": k_int_curr,
+        "delta_intangible_capital": delta_k_int,
+        "b_int": b_int,
+        "b_int_per_share": b_int_ps,
+        "p_b_int": p_b_int,
+        "intangible_share_of_adj_book": int_share,
+        "noa_int": noa_int_curr,
+        "oi_int": oi_int,
+        "rnoa_int": rnoa_int,
+        "gaap_book_distortion_flag": distortion_flag,
+    }
+
+
 def analyze_ticker(
     ticker: str,
     price_override: float | None = None,
@@ -1638,6 +1734,12 @@ def analyze_ticker(
         quote,
         is_financial_sector=metadata["is_financial_sector"],
     )
+    intangible_cap = compute_intangible_capital_adjustment(
+        annual,
+        ref_rows,
+        valuation,
+        is_financial_sector=metadata["is_financial_sector"],
+    )
 
     return {
         "metadata": metadata,
@@ -1650,6 +1752,7 @@ def analyze_ticker(
         "q4_seasonality": extracted.get("q4_seasonality"),
         "reformulated": [asdict(r) for r in ref_rows],
         "valuation": valuation,
+        "intangible_capital": intangible_cap,
         "forensic": forensic,
         "quant_diagnostics": quant,
         "sec_events": sec_events,
@@ -1832,6 +1935,14 @@ def format_markdown_report(res: dict) -> str:
     lines.append(
         f"- **Identity Audit (Latest FY{latest['fiscal_year']})**: Balance Sheet `NOA - (CSE + NFO) = ${latest['identity_bs_error']:.2f}`; Income Statement `OI - NFE - NI = ${latest['identity_is_error']:.2f}`; SBC = `{_fmt_money(latest['sbc'])}` (`{_fmt_pct(latest['sbc_pct_rev'])}` of Rev, `{_fmt_pct(latest['sbc_pct_ocf'])}` of OCF){ollev_str}{float_str}{fcf_reg_str}."
     )
+    ic = res.get("intangible_capital") or {}
+    if ic.get("available"):
+        ps_part = f" (`{_fmt_ps(ic['b_int_per_share'])}/sh`)" if ic.get("b_int_per_share") is not None else ""
+        pb_part = f" | `P/B_int = {_fmt_num(ic.get('p_b_int'))}x`" if ic.get("p_b_int") is not None else ""
+        dist_tag = " **[GAAP BOOK DISTORTION]**" if ic.get("gaap_book_distortion_flag") else ""
+        lines.append(
+            f"- **Off-Balance Intangible Capital (`K_know + K_org`)**: Total `{_fmt_money(ic['total_intangible_capital'])}` (`Knowledge = {_fmt_money(ic['knowledge_capital'])}`, `Org = {_fmt_money(ic['organization_capital'])}`) | **`B_int = {_fmt_money(ic.get('b_int'))}`**{ps_part}{pb_part} | `Intang% = {_fmt_pct(ic.get('intangible_share_of_adj_book'))}` | `RNOA_int = {_fmt_pct(ic.get('rnoa_int'))}`{dist_tag}"
+        )
     if latest["noa_regime"] == "NEGATIVE_OR_DEMINIMIS":
         lines.append(
             "> **Note**: Average Net Operating Assets `avg(NOA) <= 0` (float/deferred-revenue or cash-rich model); `RNOA` and `ATO` are omitted rather than inverted."

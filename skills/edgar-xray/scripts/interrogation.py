@@ -103,11 +103,11 @@ def _pct_s(v: float | None, digits: int = 1) -> str:
 
 
 def _flex_phrase_regex(phrase: str) -> str:
-    """Turn a multi-word company string into a flexible punctuation/whitespace word-boundary regex."""
-    tokens = [re.escape(tok) for tok in re.split(r"[\s,./&-]+", phrase.strip()) if tok]
+    """Turn a multi-word company or person string into a flexible punctuation/whitespace word-boundary regex."""
+    tokens = [re.escape(tok) for tok in re.split(r"[\s,./&\"“”'’`-]+", phrase.strip()) if tok]
     if not tokens:
         return ""
-    sep = r"[\s,./&-]+"
+    sep = r"[\s,./&\"“”'’`-]+"
     return r"(?<![A-Za-z0-9])" + sep.join(tokens) + r"(?![A-Za-z0-9])"
 
 
@@ -216,10 +216,38 @@ def build_blind_redaction_map(payload: dict) -> dict:
         nm = (tx.get("owner") or "").strip() if isinstance(tx, dict) else ""
         if nm and nm not in insider_names and len(nm) >= 4:
             insider_names.append(nm)
+
+    # Also extract named executives / related persons from 8-K 5.02 and DEF 14A snippets so --blind-mode never leaks them
+    a10k_pro = pro.get("filing_10k_audit") or {}
+    pxy_pro = pro.get("proxy_audit") or {}
+    exec_name_re = re.compile(
+        r"([A-Z][a-z]+(?:\s*[\"“]\s*[A-Za-z]{1,8}\s*[\"”])?(?:\s+[A-Z]\.?)?\s+[A-Z][a-z]+)"
+        r"(?=\s*,\s*(?:the\s+Company(?:\s*['’]\s*s)?|our)\s+(?:Chairman|Chief|President|Executive|Senior|Principal|Director|Vice))",
+    )
+    rpt_person_re = re.compile(
+        r"(?:owned\s+by|controlled\s+by|affiliated\s+with|(?:our\s+)?(?:Chairman|Chief\s+Executive\s+Officer|CEO))\s+"
+        r"([A-Z][a-z]+(?:\s+[A-Z]\.?)?\s+[A-Z][a-z]+)",
+    )
+    for ce in a10k_pro.get("cfo_cao_departures") or []:
+        ex = (ce.get("excerpt") or "") if isinstance(ce, dict) else ""
+        for nm in exec_name_re.findall(ex):
+            clean_nm = re.sub(r"\s+", " ", nm).strip()
+            if clean_nm and clean_nm not in insider_names and len(clean_nm) >= 6:
+                insider_names.append(clean_nm)
+    for sn in list(pxy_pro.get("proxy_rpt_snippets") or []) + list(pxy_pro.get("share_pledging_snippets") or []):
+        for pat in (exec_name_re, rpt_person_re):
+            for nm in pat.findall(sn):
+                clean_nm = re.sub(r"\s+", " ", nm).strip()
+                if clean_nm and clean_nm not in insider_names and len(clean_nm) >= 6:
+                    insider_names.append(clean_nm)
+
     for idx, nm in enumerate(insider_names, start=1):
         tag = f"[INSIDER_{idx}]"
         legend[tag] = nm
         _add_rule(_flex_phrase_regex(nm), True, tag, len(nm) + 12)
+        stripped_nick = re.sub(r'\s*["“]\s*[A-Za-z]{1,8}\s*["”]\s*', " ", nm).strip()
+        if stripped_nick != nm and len(stripped_nick) >= 6:
+            _add_rule(_flex_phrase_regex(stripped_nick), True, tag, len(stripped_nick) + 12)
 
     rules.sort(key=lambda r: r["priority"], reverse=True)
     return {

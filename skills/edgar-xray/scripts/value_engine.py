@@ -1656,7 +1656,7 @@ def analyze_ticker(
 ) -> dict:
     """Run full open-source Accounting Value & SEC EDGAR Forensic analysis (point-in-time bounded if as_of_date set)."""
     cik_info = resolve_entity(ticker, use_cache=use_cache, cache_dir=cache_dir)
-    submissions = fetch_submissions(cik_info["cik10"], use_cache=use_cache, cache_dir=cache_dir)
+    submissions = fetch_submissions(cik_info["cik10"], use_cache=use_cache, cache_dir=cache_dir, as_of_date=as_of_date)
     company_facts = fetch_company_facts(cik_info["cik10"], use_cache=use_cache, cache_dir=cache_dir)
     if as_of_date:
         submissions = filter_submissions_as_of(submissions, as_of_date)

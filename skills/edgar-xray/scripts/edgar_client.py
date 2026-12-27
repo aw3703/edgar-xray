@@ -182,14 +182,126 @@ def lookup_cik(
     raise ValueError(f"Ticker '{ticker}' not found in SEC company_tickers.json")
 
 
+def hydrate_submissions_history(
+    submissions: dict,
+    as_of_date: str | None = None,
+    min_annual: int = 2,
+    max_overflow_files: int = 3,
+    use_cache: bool = True,
+    cache_dir: Path | None = DEFAULT_CACHE_DIR,
+) -> dict:
+    """Extend SEC submissions recent arrays with overflow submissions-NNN.json files when needed."""
+    filings = submissions.get("filings") or {}
+    recent = filings.get("recent") or {}
+    overflow_files = filings.get("files") or []
+    if not overflow_files or not recent:
+        return submissions
+
+    cutoff_dt = _parse_iso_date(as_of_date) if as_of_date else None
+    cutoff_str = cutoff_dt.isoformat() if cutoff_dt else "9999-12-31"
+
+    def _annual_dates_and_earliest(rec_dict: dict) -> tuple[list[date], str | None]:
+        forms_l = rec_dict.get("form") or []
+        dates_l = rec_dict.get("filingDate") or []
+        seen_dts: list[date] = []
+        earliest: str | None = None
+        for frm, fdt in zip(forms_l, dates_l):
+            if not fdt:
+                continue
+            ds = str(fdt)[:10]
+            if earliest is None or ds < earliest:
+                earliest = ds
+            if ds > cutoff_str:
+                continue
+            if str(frm).upper() in {"10-K", "20-F"}:
+                dt = _parse_iso_date(ds)
+                if dt and all(abs((dt - p).days) >= 180 for p in seen_dts):
+                    seen_dts.append(dt)
+        seen_dts.sort(reverse=True)
+        return seen_dts, earliest
+
+    ann_dts, earliest_dt = _annual_dates_and_earliest(recent)
+    need_older_window = bool(cutoff_dt and earliest_dt and earliest_dt > cutoff_str)
+    if len(ann_dts) >= min_annual and not need_older_window:
+        return submissions
+
+    headers = {"User-Agent": get_sec_user_agent(), "Accept-Encoding": "identity"}
+    new_recent: dict = {k: list(v) if isinstance(v, list) else v for k, v in recent.items()}
+
+    # Prioritize overflow shards whose [filingFrom, filingTo] covers target windows (prior annual or as_of cutoff)
+    prioritized: list[tuple[int, dict]] = []
+    target_prior_dt = (ann_dts[-1] - timedelta(days=365)) if ann_dts else None
+    for idx_f, entry in enumerate(overflow_files):
+        f_from = str(entry.get("filingFrom") or "")[:10]
+        f_to = str(entry.get("filingTo") or "")[:10]
+        if cutoff_dt and f_from and f_from > cutoff_str:
+            continue
+        score = idx_f + 100
+        d_from = _parse_iso_date(f_from)
+        d_to = _parse_iso_date(f_to)
+        if d_from and d_to:
+            if cutoff_dt and earliest_dt and earliest_dt > cutoff_str:
+                if d_from <= cutoff_dt <= d_to or (cutoff_dt - timedelta(days=400)) <= d_to <= cutoff_dt:
+                    score = abs((cutoff_dt - d_to).days) // 30
+            elif target_prior_dt:
+                win_lo = target_prior_dt - timedelta(days=60)
+                win_hi = target_prior_dt + timedelta(days=60)
+                if not (d_to < win_lo or d_from > win_hi):
+                    score = 0
+        prioritized.append((score, entry))
+    prioritized.sort(key=lambda x: x[0])
+
+    fetched = 0
+    for _prio, entry in prioritized:
+        if fetched >= max_overflow_files:
+            break
+        fname = entry.get("name")
+        if not fname:
+            continue
+        try:
+            ov_data = _http_get_json(
+                f"https://data.sec.gov/submissions/{fname}",
+                headers=headers,
+                cache_dir=cache_dir,
+                ttl_seconds=86400,
+                use_cache=use_cache,
+                is_sec=True,
+            )
+            fetched += 1
+        except Exception:
+            continue
+
+        ov_rec = (ov_data.get("filings") or {}).get("recent", ov_data)
+        ov_dates = ov_rec.get("filingDate") or []
+        n_ov = len(ov_dates)
+        if not isinstance(ov_dates, list) or n_ov == 0:
+            continue
+        for k, cur_list in new_recent.items():
+            ov_list = ov_rec.get(k)
+            if isinstance(cur_list, list) and isinstance(ov_list, list) and len(ov_list) == n_ov:
+                cur_list.extend(ov_list)
+
+        ann_dts, earliest_dt = _annual_dates_and_earliest(new_recent)
+        need_older_window = bool(cutoff_dt and earliest_dt and earliest_dt > cutoff_str)
+        if len(ann_dts) >= min_annual and not need_older_window:
+            break
+
+    out = dict(submissions)
+    out_filings = dict(filings)
+    out_filings["recent"] = new_recent
+    out["filings"] = out_filings
+    return out
+
+
 def fetch_submissions(
     cik10: str,
     use_cache: bool = True,
     cache_dir: Path | None = DEFAULT_CACHE_DIR,
+    as_of_date: str | None = None,
 ) -> dict:
-    """Fetch SEC EDGAR submissions metadata JSON for a 10-digit CIK."""
+    """Fetch SEC EDGAR submissions JSON for a 10-digit CIK, hydrating overflow history when needed."""
     headers = {"User-Agent": get_sec_user_agent(), "Accept-Encoding": "identity"}
-    return _http_get_json(
+    raw = _http_get_json(
         f"https://data.sec.gov/submissions/CIK{cik10}.json",
         headers=headers,
         cache_dir=cache_dir,
@@ -197,6 +309,7 @@ def fetch_submissions(
         use_cache=use_cache,
         is_sec=True,
     )
+    return hydrate_submissions_history(raw, as_of_date=as_of_date, use_cache=use_cache, cache_dir=cache_dir)
 
 
 def fetch_company_facts(
@@ -545,6 +658,7 @@ FLOW_CONCEPT_TAGS: dict[str, list[tuple[str, str]]] = {
         ("us-gaap", "RevenueFromContractWithCustomerIncludingAssessedTax"),
         ("us-gaap", "SalesRevenueGoodsNet"),
         ("us-gaap", "SalesRevenueServicesNet"),
+        ("us-gaap", "RevenuesNetOfInterestExpense"),
     ],
     "cogs": [
         ("us-gaap", "CostOfGoodsAndServicesSold"),
@@ -1642,6 +1756,10 @@ def extract_quarterly_trajectory(
                 return float(best_item["val"])
         return None
 
+    has_annual_gp_or_cogs = any(
+        r.get("gross_profit") is not None or r.get("cogs") is not None for r in annual_records[-2:]
+    )
+
     # Gather standalone Q ends from 10-Q revenue
     by_end: dict[str, dict] = {}
     for (end_str, _dur), rev_val in q_maps["revenue"].items():
@@ -1659,7 +1777,7 @@ def extract_quarterly_trajectory(
                     best_v = float(v)
                     break
             rec[concept] = best_v
-        if rec["gross_profit"] is None and rec["cogs"] is not None:
+        if rec["gross_profit"] is None and rec["cogs"] is not None and has_annual_gp_or_cogs:
             rec["gross_profit"] = rec["revenue"] - rec["cogs"]
         by_end[end_str] = rec
 
@@ -1700,7 +1818,7 @@ def extract_quarterly_trajectory(
             fy_v = a_rec.get(concept)
             y9_v = _find_9m_near(ytd9_maps[concept], target_9m)
             rec[concept] = (float(fy_v) - y9_v) if (fy_v is not None and y9_v is not None) else None
-        if rec["gross_profit"] is None and rec["cogs"] is not None:
+        if rec["gross_profit"] is None and rec["cogs"] is not None and has_annual_gp_or_cogs:
             rec["gross_profit"] = q4_rev - rec["cogs"]
         by_end[fy_end] = rec
 
@@ -1720,6 +1838,17 @@ def extract_quarterly_trajectory(
                 continue
         deduped.append(item)
 
+    # Reject stale 10-Q tags (e.g. bank XBRL revenue tags discontinued after 2014)
+    latest_fy_dt = _parse_iso_date(annual_records[-1].get("period_end"))
+    latest_q_dt = _parse_iso_date(deduped[-1]["period_end"]) if deduped else None
+    if latest_fy_dt and latest_q_dt and (latest_fy_dt - latest_q_dt).days > 400:
+        return {"available": False, "reason": "No current-era 10-Q revenue tags matching latest fiscal year."}
+    if latest_fy_dt:
+        cutoff_q = latest_fy_dt - timedelta(days=1200)
+        deduped = [it for it in deduped if (_parse_iso_date(it["period_end"]) or latest_fy_dt) >= cutoff_q]
+    if len(deduped) < 3:
+        return {"available": False, "reason": "Fewer than 3 current-era standalone quarterly periods found."}
+
     window = deduped[-(max_quarters + 5):]
     # Populate balance-sheet snapshots and ratios
     for row in window:
@@ -1727,7 +1856,13 @@ def extract_quarterly_trajectory(
         fb = row.pop("fy_fallback", None) or {}
         ar = _instant_bs_near("receivables", q_dt) if q_dt else None
         inv = _instant_bs_near("inventory", q_dt) if q_dt else None
-        def_rev = _instant_bs_near("deferred_revenue_total", q_dt) if q_dt else None
+        d_curr = _instant_bs_near("deferred_rev_curr", q_dt) if q_dt else None
+        d_noncurr = _instant_bs_near("deferred_rev_noncurr", q_dt) if q_dt else None
+        def_rev = (
+            ((d_curr or 0.0) + (d_noncurr or 0.0))
+            if (d_curr is not None or d_noncurr is not None)
+            else None
+        )
         if ar is None:
             ar = fb.get("receivables")
         if inv is None:
@@ -1879,10 +2014,13 @@ def extract_debt_maturity_wall(
     due_24m = (buckets["y1"] or 0.0) + (buckets["y2"] or 0.0)
     pct_due_24m = (due_24m / total_sched) if total_sched > 0.0 else None
     liquid_cash = float(latest_fy.get("financial_assets") or latest_fy.get("cash") or 0.0)
+    latest_ocf = max(0.0, float(latest_fy.get("ocf") or 0.0))
+    liquidity_pool = liquid_cash + latest_ocf
     coverage = (liquid_cash / due_24m) if due_24m > 0.0 else None
+    liquidity_coverage_24m = (liquidity_pool / due_24m) if due_24m > 0.0 else None
     wall_flag = bool(
         due_24m > 0.0
-        and (due_24m > liquid_cash or (pct_due_24m is not None and pct_due_24m >= 0.40 and due_24m > 0.75 * liquid_cash))
+        and (due_24m > liquidity_pool or (pct_due_24m is not None and pct_due_24m >= 0.25 and due_24m > liquid_cash))
     )
 
     return {
@@ -1894,7 +2032,9 @@ def extract_debt_maturity_wall(
         "total_scheduled": total_sched,
         "pct_due_24m": pct_due_24m,
         "liquid_cash": liquid_cash,
+        "latest_ocf": latest_ocf,
         "near_term_cash_coverage": coverage,
+        "liquidity_coverage_24m": liquidity_coverage_24m,
         "maturity_wall_flag": wall_flag,
     }
 
@@ -2215,7 +2355,10 @@ def fetch_exhibit_21(
         return None
 
     primary_doc = str(filing_meta.get("primary_document") or "").split("/")[-1].lower()
-    ex21_pat = re.compile(r"(?:^|[^0-9])(?:ex|exhibit)[-_.]?21(?:[-_.]\d|[12](?=\D|$)|(?=\D|$))|subsidiar", re.IGNORECASE)
+    ex21_pat = re.compile(
+        r"(?:exhibit|(?:19|20)\d{2}[-_.]?ex|(?<![0-9])ex)[-_.]?21(?:(?=10x?k)|[-_.]?[12](?=[._-]|fy|sub|\b|$)|(?=[._-]|fy|sub|\b|$))|subsidiar",
+        re.IGNORECASE,
+    )
     r_report_pat = re.compile(r"^r\d+\.htm", re.IGNORECASE)
 
     candidates: list[tuple[int, str]] = []

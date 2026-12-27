@@ -1092,6 +1092,7 @@ def fetch_and_audit_10k_and_events(
     skip_10k: bool = False,
     use_cache: bool = True,
     cache_dir: Path | None = DEFAULT_CACHE_DIR,
+    as_of_date: str | None = None,
 ) -> dict:
     """Download latest 10-K/20-F, NT/4.01/4.02 narratives, and targeted 8-K 5.02 CFO/CAO departure clauses."""
     annual_audit: dict = {"available": False, "reason": "Skipped (--skip-10k) or no 10-K/20-F."}
@@ -1110,6 +1111,7 @@ def fetch_and_audit_10k_and_events(
             annual_audit["form"] = la["form"]
             annual_audit["filing_date"] = la["filing_date"]
             annual_audit["accession"] = la["accession"]
+            annual_audit["_latest_clean_text"] = clean_txt
         except Exception as exc:
             annual_audit = {"available": False, "reason": f"10-K fetch/parse failed: {exc}"}
 
@@ -1149,13 +1151,13 @@ def fetch_and_audit_10k_and_events(
     # Targeted 8-K 5.02 CFO / CAO / Audit-Chair departure scan (up to 3 recent filings in 540d)
     cfo_cao_departures: list[dict] = []
     if not skip_10k:
-        today = date.today()
+        today = _parse_iso_date(as_of_date) or date.today()
         scanned_502 = 0
         for ev in sec_events.get("high_risk_events", []):
             if ev["code"] != "8-K 5.02":
                 continue
             ev_dt = _parse_iso_date(ev.get("date"))
-            if ev_dt is None or (today - ev_dt).days > 540:
+            if ev_dt is None or ev_dt > today or (today - ev_dt).days > 540:
                 continue
             doc = ev.get("primary_document")
             if not doc:
@@ -1206,6 +1208,8 @@ def run_peer_benchmarking(
     target_res: dict,
     peer_tickers: list[str],
     required_return_eq: float = 0.09,
+    skip_quote: bool = False,
+    as_of_date: str | None = None,
     use_cache: bool = True,
     cache_dir: Path | None = DEFAULT_CACHE_DIR,
 ) -> dict:
@@ -1220,6 +1224,8 @@ def run_peer_benchmarking(
                 pt,
                 required_return_eq=required_return_eq,
                 years=4,
+                skip_quote=skip_quote,
+                as_of_date=as_of_date,
                 use_cache=use_cache,
                 cache_dir=cache_dir,
             )
@@ -2139,7 +2145,7 @@ def run_xray_analysis(
 ) -> dict:
     """Execute complete Value Investing, Quantitative Diagnostics, Forensic, Proxy, and Public Alt-Data pipeline."""
     cik_info = resolve_entity(ticker, use_cache=use_cache, cache_dir=cache_dir)
-    submissions = fetch_submissions(cik_info["cik10"], use_cache=use_cache, cache_dir=cache_dir)
+    submissions = fetch_submissions(cik_info["cik10"], use_cache=use_cache, cache_dir=cache_dir, as_of_date=as_of_date)
     company_facts = fetch_company_facts(cik_info["cik10"], use_cache=use_cache, cache_dir=cache_dir)
     if as_of_date:
         submissions = filter_submissions_as_of(submissions, as_of_date)
@@ -2276,7 +2282,10 @@ def run_xray_analysis(
         skip_10k=skip_10k,
         use_cache=use_cache,
         cache_dir=cache_dir,
+        as_of_date=as_of_date,
     )
+    cached_latest_clean_10k = (audit_10k_res.get("annual_filing_audit") or {}).pop("_latest_clean_text", None)
+    cached_latest_acc = (audit_10k_res.get("annual_filing_audit") or {}).get("accession")
 
     if skip_form4:
         form4_res = {"filings_scanned": 0, "skipped": True}
@@ -2299,6 +2308,8 @@ def run_xray_analysis(
             base_res,
             peer_list,
             required_return_eq=required_return_eq,
+            skip_quote=skip_quote,
+            as_of_date=as_of_date,
             use_cache=use_cache,
             cache_dir=cache_dir,
         )
@@ -2363,13 +2374,17 @@ def run_xray_analysis(
         filings_2y = sec_events.get("recent_annual_filings") or []
         if len(filings_2y) >= 2 and filings_2y[0].get("primary_document") and filings_2y[1].get("primary_document"):
             try:
-                raw_new = fetch_filing_text(
-                    metadata["cik_int"],
-                    filings_2y[0]["accession"],
-                    filings_2y[0]["primary_document"],
-                    use_cache=use_cache,
-                    cache_dir=cache_dir,
-                )
+                if cached_latest_clean_10k and cached_latest_acc == filings_2y[0]["accession"]:
+                    clean_new = cached_latest_clean_10k
+                else:
+                    raw_new = fetch_filing_text(
+                        metadata["cik_int"],
+                        filings_2y[0]["accession"],
+                        filings_2y[0]["primary_document"],
+                        use_cache=use_cache,
+                        cache_dir=cache_dir,
+                    )
+                    clean_new = html_to_clean_text(raw_new)
                 raw_old = fetch_filing_text(
                     metadata["cik_int"],
                     filings_2y[1]["accession"],
@@ -2377,7 +2392,6 @@ def run_xray_analysis(
                     use_cache=use_cache,
                     cache_dir=cache_dir,
                 )
-                clean_new = html_to_clean_text(raw_new)
                 clean_old = html_to_clean_text(raw_old)
                 filing_diff_res = compute_yoy_10k_diff(
                     clean_new,
@@ -2402,14 +2416,17 @@ def run_xray_analysis(
         elif len(filings_2y) >= 1 and filings_2y[0].get("primary_document"):
             filing_diff_res = {"available": False, "reason": "Fewer than 2 annual 10-K/20-F filings in submissions."}
             try:
-                raw_new = fetch_filing_text(
-                    metadata["cik_int"],
-                    filings_2y[0]["accession"],
-                    filings_2y[0]["primary_document"],
-                    use_cache=use_cache,
-                    cache_dir=cache_dir,
-                )
-                clean_new = html_to_clean_text(raw_new)
+                if cached_latest_clean_10k and cached_latest_acc == filings_2y[0]["accession"]:
+                    clean_new = cached_latest_clean_10k
+                else:
+                    raw_new = fetch_filing_text(
+                        metadata["cik_int"],
+                        filings_2y[0]["accession"],
+                        filings_2y[0]["primary_document"],
+                        use_cache=use_cache,
+                        cache_dir=cache_dir,
+                    )
+                    clean_new = html_to_clean_text(raw_new)
                 audit_report_sig = analyze_audit_report_signals(clean_new, None)
                 disclosure_q_res = analyze_disclosure_quality_and_governance(
                     clean_new, None, xbrl_tag_count=xbrl_tag_count

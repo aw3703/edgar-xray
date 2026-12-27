@@ -956,6 +956,10 @@ _GEO_CHINA_PAT2 = re.compile(
     r"\b(\d{1,2}(?:\.\d+)?)\s*%.{0,60}?\b(?:china|prc|taiwan|greater\s+china)\b",
     re.IGNORECASE,
 )
+_GEO_ATTRIB_US_PAT = re.compile(
+    r"\battributed\s+to\s+end\s+customers\s+based\s+in\s+the\s+united\s+states\b|\bend\s+customers\s+based\s+in\s+the\s+u\.?s\.?\b",
+    re.IGNORECASE,
+)
 
 
 def analyze_concentration_exposure(latest_text: str, prior_text: str | None = None) -> dict:
@@ -985,7 +989,7 @@ def analyze_concentration_exposure(latest_text: str, prior_text: str | None = No
                         customer_snips.append(sent)
         if any(k in low for k in ("china", "prc", "taiwan", "greater china")) and any(
             u in low for u in ("revenue", "sales", "supplier", "manufactur", "assembl", "foundry", "facility")
-        ):
+        ) and not _GEO_ATTRIB_US_PAT.search(low):
             g_vals = [float(x) for x in (_GEO_CHINA_PAT1.findall(sent) + _GEO_CHINA_PAT2.findall(sent)) if 5.0 <= float(x) <= 99.9]
             if g_vals:
                 geo_pcts.extend(g_vals)

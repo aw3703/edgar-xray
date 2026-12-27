@@ -12,9 +12,19 @@ _PLEDGE_MENTION_RE = re.compile(
     re.IGNORECASE,
 )
 _PLEDGE_PROHIBIT_RE = re.compile(
-    r"\b(?:prohibit(?:s|ed|ing)?|do(?:es)?\s+not\s+permit|forbid(?:s|den)?|not\s+permitted|"
+    r"\b(?:prohibit(?:s|ed|ing|ion|ions)?|do(?:es)?\s+not\s+permit|forbid(?:s|den)?|not\s+permitted|"
+    r"may\s+not(?:\s+be)?|cannot(?:\s+be)?|must\s+not(?:\s+be)?|shall\s+not(?:\s+be)?|"
+    r"barred\s+from|restricted\s+from|ban\s+on\s+pledging|not\s+allowed\s+to\s+pledge|"
     r"none\s+of\s+our\s+(?:directors|executive|officers)|no\s+shares\s+(?:are|were|have\s+been)\s+pledged|"
     r"no\s+(?:director|executive\s+officer)\s+(?:has|have)\s+pledged|against\s+pledging)\b",
+    re.IGNORECASE,
+)
+_PLEDGE_CONFIRMED_RE = re.compile(
+    r"\b(?:has\s+pledged|have\s+pledged|shares\s+(?:are\s+)?pledged|pledged\s+as\s+collateral)\b",
+    re.IGNORECASE,
+)
+_PLEDGE_POLICY_ALLOW_RE = re.compile(
+    r"(?:\bmay\s+pledge\b|\bpledging\s+policy\b.{0,120}?(?:limit\s+of|upon\s+approval|approved\s+in\s+advance)|\bupon\s+approval.{0,120}?\bpledge\b)",
     re.IGNORECASE,
 )
 _DUAL_CLASS_RE = re.compile(
@@ -69,9 +79,18 @@ _PROXY_PRINCIPAL_RE = re.compile(
     r"family\s+member|controlling\s+stockholder|majority\s+stockholder|owned\s+by|affiliated\s+with)\b",
     re.IGNORECASE,
 )
+_PROXY_RPT_STOP_RE = re.compile(
+    r"(?:\bcompensation\s+discussion\s+and\s+analysis\b|\bexecutive\s+compensation\b|"
+    r"\baudit\s+committee\s+report\b|\bproposal\s+(?:no\.?\s*)?\d+\b|\bbeneficial\s+ownership\s+of\b)",
+    re.IGNORECASE,
+)
+_PROXY_XREF_PRE_RE = re.compile(
+    r"\b(?:see|described\s+in|discussed\s+in|refer\s+to|section\s+titled|under\s+the\s+heading)\s*$",
+    re.IGNORECASE,
+)
 _PROXY_ECONOMIC_CUE_RE = re.compile(
-    r"(?:\$\d|\b(?:lease[ds]?|sublease|loan(?:ed|s)?|purchase[ds]?|sold|services?|consulting|"
-    r"royalt(?:y|ies)|paid|fees?|reimburs|million|thousand|compensation|revenue)\b)",
+    r"(?:\$\d|\b(?:lease[ds]?|sublease|loan(?:ed|s)?|purchase[ds]?|sold|service\s+agreement|services?|consulting|"
+    r"royalt(?:y|ies)|paid|fees?|reimburs|million|thousand|security\s+company|aircraft|revenue)\b)",
     re.IGNORECASE,
 )
 _PROXY_RPT_NOISE_RE = re.compile(
@@ -87,12 +106,13 @@ def analyze_proxy_statement(raw_html: str, filing_meta: dict | None = None) -> d
         return {"available": False, "reason": "Empty DEF 14A document."}
 
     clean_text = html_to_clean_text(raw_html)
-    if len(clean_text) < 100:
+    if len(clean_text) < 40:
         return {"available": False, "reason": "DEF 14A normalized prose too short."}
 
     sents = _split_sentences(clean_text, max_sentences=3500)
 
-    pledge_snips: list[str] = []
+    confirmed_pledge_snips: list[str] = []
+    policy_pledge_snips: list[str] = []
     dual_class_flag = False
     staggered_board_flag = False
     tax_gross_up_flag = False
@@ -102,11 +122,13 @@ def analyze_proxy_statement(raw_html: str, filing_meta: dict | None = None) -> d
 
     for sent in sents:
         low = sent.lower()
-        # 1. Share Pledging vs Prohibition Boilerplate
+        # 1. Share Pledging (Confirmed Active vs Conditional Policy Allowance vs Prohibition)
         if _PLEDGE_MENTION_RE.search(sent) and any(k in low for k in ("shares", "stock", "securities", "collateral")):
-            if not _PLEDGE_PROHIBIT_RE.search(sent) and len(pledge_snips) < 2:
-                if re.search(r"\b(?:has\s+pledged|have\s+pledged|pledged\s+as\s+collateral|shares\s+pledged|collateral\s+for)\b", low):
-                    pledge_snips.append(sent)
+            if not _PLEDGE_PROHIBIT_RE.search(sent):
+                if _PLEDGE_CONFIRMED_RE.search(sent) and len(confirmed_pledge_snips) < 2:
+                    confirmed_pledge_snips.append(sent)
+                elif _PLEDGE_POLICY_ALLOW_RE.search(sent) and len(policy_pledge_snips) < 2:
+                    policy_pledge_snips.append(sent)
 
         # 2. Governance Entrenchment
         if _DUAL_CLASS_RE.search(sent):
@@ -144,16 +166,23 @@ def analyze_proxy_statement(raw_html: str, filing_meta: dict | None = None) -> d
                 except ValueError:
                     pass
 
-    # 6. Item 404 Related-Party Section Extraction
+    # 6. Item 404 Related-Party Section Extraction (skip cross-references & ToC; stop at CD&A/Proposals)
     rpt_snips: list[str] = []
     best_hdr_pos = None
     for hm in _PROXY_RPT_HDR_RE.finditer(clean_text):
         tail_chunk = clean_text[hm.end(): min(len(clean_text), hm.end() + 80)]
+        pre_chunk = clean_text[max(0, hm.start() - 40): hm.start()]
         if re.match(r"^\s*\.{2,}|\s+\d{1,3}\b", tail_chunk):
+            continue
+        if _PROXY_XREF_PRE_RE.search(pre_chunk):
             continue
         best_hdr_pos = hm.start()
     if best_hdr_pos is not None:
         rpt_slice = clean_text[best_hdr_pos: min(len(clean_text), best_hdr_pos + 18000)]
+        if len(rpt_slice) > 220:
+            m_stop = _PROXY_RPT_STOP_RE.search(rpt_slice[200:])
+            if m_stop:
+                rpt_slice = rpt_slice[: 200 + m_stop.start()]
         for sent in _split_sentences(rpt_slice, max_sentences=120):
             if _PROXY_RPT_NOISE_RE.search(sent):
                 continue
@@ -171,9 +200,18 @@ def analyze_proxy_statement(raw_html: str, filing_meta: dict | None = None) -> d
     if tax_gross_up_flag:
         entrenchment_flags.append("Active Excise Tax / Parachute Gross-Up Provisions")
 
+    pledging_status = (
+        "CONFIRMED_ACTIVE"
+        if confirmed_pledge_snips
+        else ("PERMITTED_BY_POLICY" if policy_pledge_snips else "PROHIBITED_OR_NONE")
+    )
+    all_pledge_snips = (confirmed_pledge_snips + policy_pledge_snips)[:2]
+
     governance_flags: list[str] = []
-    if pledge_snips:
-        governance_flags.append("Active Insider Share Pledging / Margin Collateral Disclosed in DEF 14A")
+    if confirmed_pledge_snips:
+        governance_flags.append("Confirmed Active Insider Share Pledging Disclosed in DEF 14A")
+    elif policy_pledge_snips:
+        governance_flags.append("Conditional Insider Share Pledging Permitted by DEF 14A Policy")
     if entrenchment_flags:
         governance_flags.extend(entrenchment_flags)
     if sop_dissent_flag:
@@ -188,8 +226,9 @@ def analyze_proxy_statement(raw_html: str, filing_meta: dict | None = None) -> d
         "available": True,
         "filing_date": (filing_meta or {}).get("filing_date"),
         "accession": (filing_meta or {}).get("accession"),
-        "share_pledging_flag": bool(pledge_snips),
-        "share_pledging_snippets": pledge_snips,
+        "pledging_status": pledging_status,
+        "share_pledging_flag": bool(all_pledge_snips),
+        "share_pledging_snippets": all_pledge_snips,
         "dual_class_flag": dual_class_flag,
         "staggered_board_flag": staggered_board_flag,
         "tax_gross_up_flag": tax_gross_up_flag,

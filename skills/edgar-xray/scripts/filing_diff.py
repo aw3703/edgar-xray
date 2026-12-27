@@ -589,9 +589,11 @@ def analyze_management_commentary(
 # ---------------------------------------------------------------------------
 
 _CAM_THEME_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
+    ("inventory_valuation", re.compile(r"\binventor(?:y|ies)\b.{0,90}\b(?:valuation|excess|obsolete|write-?down|reserve|lower\s+of\s+cost)|\bvaluation\s+of\s+inventor", re.IGNORECASE)),
     ("ma_valuation", re.compile(r"business\s+combination|acquisition|fair\s+value\s+of\s+(?:acquired\s+)?intangible|contingent\s+consideration", re.IGNORECASE)),
     ("goodwill_impairment", re.compile(r"\bgoodwill\b.{0,80}\bimpairment|\bimpairment\b.{0,80}\bgoodwill", re.IGNORECASE)),
     ("revenue_recognition", re.compile(r"revenue\s+recognition|standalone\s+selling\s+price|variable\s+consideration|principal\s+versus\s+agent|asc\s+606", re.IGNORECASE)),
+    ("going_concern_liquidity", re.compile(r"going\s+concern|substantial\s+doubt|debt\s+covenant\s+compliance", re.IGNORECASE)),
     ("tax_reserves", re.compile(r"uncertain\s+tax|valuation\s+allowance|income\s+tax(?:es)?", re.IGNORECASE)),
     ("credit_loss", re.compile(r"allowance\s+for\s+(?:credit|loan)\s+losses|expected\s+credit\s+loss", re.IGNORECASE)),
 ]
@@ -600,19 +602,32 @@ _REAUDIT_PAT = re.compile(
     r"\b(?:re-?audit(?:ed|ing)?|predecessor\s+auditor(?:s)?|audited\s+by\s+other\s+auditors|previously\s+audited\s+by)\b",
     re.IGNORECASE,
 )
+_CAM_END_PAT = re.compile(
+    r"(?:/s/|we\s+have\s+served\s+as\s+the\s+company(?:'s)?\s+auditor\s+since|consolidated\s+balance\s+sheets|consolidated\s+statements\s+of\s+(?:operations|income))",
+    re.IGNORECASE,
+)
+
+
+def _truncate_cam_block(block: str) -> str:
+    if not block or len(block) <= 140:
+        return block
+    m_end = _CAM_END_PAT.search(block[120:])
+    if m_end:
+        return block[: 120 + m_end.start()].strip()
+    return block
 
 
 def _extract_cam_block(clean_text: str) -> str:
     sec = extract_10k_sections(clean_text).get("critical_audit_matters", "")
     if sec:
-        return sec
+        return _truncate_cam_block(sec)
     for m in re.finditer(r"\bcritical\s+audit\s+matters?\b", clean_text or "", re.IGNORECASE):
         if _is_toc_hit(clean_text, m.start(), m.end()):
             continue
         win = clean_text[m.start(): min(len(clean_text), m.start() + 6500)]
         if re.search(r"there\s+(?:are|were)\s+no\s+critical\s+audit\s+matters", win[:180], re.IGNORECASE):
             continue
-        return win
+        return _truncate_cam_block(win)
     return ""
 
 
@@ -630,7 +645,9 @@ def analyze_audit_report_signals(latest_text: str, prior_text: str | None = None
     latest_themes = set(_cam_themes_for_text(cam_latest))
     prior_themes = set(_cam_themes_for_text(cam_prior))
     new_themes = sorted(latest_themes - prior_themes)
-    new_high_risk = bool(set(new_themes) & {"ma_valuation", "goodwill_impairment", "revenue_recognition"})
+    new_high_risk = bool(
+        set(new_themes) & {"inventory_valuation", "ma_valuation", "goodwill_impairment", "revenue_recognition", "going_concern_liquidity"}
+    )
 
     re_audit_hits: list[str] = []
     txt = latest_text or ""
@@ -917,4 +934,75 @@ def analyze_disclosure_quality_and_governance(
             "modified": modified_cnt,
         },
         "item_408_snippets": item408_snips,
+    }
+
+
+_CUST_PCT_PAT1 = re.compile(
+    r"\b(?:customer|distributor|partner|reseller|accounts?\s+receivable)\b.{0,90}?"
+    r"\b(?:accounted\s+for|represented|comprised|approximately|exceeded)\s+(?:approximately\s+|approx\.?\s+)?(\d{1,2}(?:\.\d+)?)\s*%",
+    re.IGNORECASE,
+)
+_CUST_PCT_PAT2 = re.compile(
+    r"\b(\d{1,2}(?:\.\d+)?)\s*%\s+of\s+(?:our\s+)?(?:total\s+)?(?:net\s+)?(?:revenue|sales|accounts\s+receivable)\b",
+    re.IGNORECASE,
+)
+_CUST_HYPO_PAT = re.compile(r"\b(?:could\s+account|may\s+represent|might\s+account|would\s+adversely)\b", re.IGNORECASE)
+
+_GEO_CHINA_PAT1 = re.compile(
+    r"\b(?:china|prc|taiwan|greater\s+china)\b.{0,90}?(\d{1,2}(?:\.\d+)?)\s*%",
+    re.IGNORECASE,
+)
+_GEO_CHINA_PAT2 = re.compile(
+    r"\b(\d{1,2}(?:\.\d+)?)\s*%.{0,60}?\b(?:china|prc|taiwan|greater\s+china)\b",
+    re.IGNORECASE,
+)
+
+
+def analyze_concentration_exposure(latest_text: str, prior_text: str | None = None) -> dict:
+    """Extract disclosed single-customer / AR concentration and China / Taiwan geopolitical revenue/supply exposure."""
+    if not latest_text:
+        return {"available": False, "reason": "Empty 10-K text."}
+
+    customer_pcts: list[float] = []
+    customer_snips: list[str] = []
+    geo_pcts: list[float] = []
+    geo_snips: list[str] = []
+
+    for sent in _split_sentences(latest_text, max_sentences=1800):
+        low = sent.lower()
+        if any(k in low for k in ("customer", "distributor", "partner", "reseller", "accounts receivable", "concentration")):
+            if not _CUST_HYPO_PAT.search(low):
+                hits1 = [float(x) for x in _CUST_PCT_PAT1.findall(sent) if 5.0 <= float(x) <= 99.9]
+                hits2 = (
+                    [float(x) for x in _CUST_PCT_PAT2.findall(sent) if 5.0 <= float(x) <= 99.9]
+                    if re.search(r"\b(?:customer|distributor|partner|reseller|one\s+entity|two\s+|three\s+)\b", low)
+                    else []
+                )
+                vals = hits1 + hits2
+                if vals:
+                    customer_pcts.extend(vals)
+                    if len(customer_snips) < 3 and sent not in customer_snips:
+                        customer_snips.append(sent)
+        if any(k in low for k in ("china", "prc", "taiwan", "greater china")) and any(
+            u in low for u in ("revenue", "sales", "supplier", "manufactur", "assembl", "foundry", "facility")
+        ):
+            g_vals = [float(x) for x in (_GEO_CHINA_PAT1.findall(sent) + _GEO_CHINA_PAT2.findall(sent)) if 5.0 <= float(x) <= 99.9]
+            if g_vals:
+                geo_pcts.extend(g_vals)
+                if len(geo_snips) < 2 and sent not in geo_snips:
+                    geo_snips.append(sent)
+
+    max_cust = max(customer_pcts) if customer_pcts else None
+    max_china = max(geo_pcts) if geo_pcts else None
+    cust_flag = bool(max_cust is not None and max_cust >= 15.0)
+    china_flag = bool(max_china is not None and max_china >= 15.0)
+
+    return {
+        "available": bool(customer_pcts or geo_pcts),
+        "max_single_customer_pct": max_cust,
+        "customer_snippets": customer_snips,
+        "single_customer_risk_flag": cust_flag,
+        "china_max_pct": max_china,
+        "geo_snippets": geo_snips,
+        "china_exposure_flag": china_flag,
     }

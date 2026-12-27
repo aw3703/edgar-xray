@@ -284,6 +284,10 @@ def build_interrogation_dossier_with_map(
     audit_sig = pro.get("audit_report_signals") or {}
     ex21_diff = pro.get("exhibit_21_diff") or {}
     disc_q = pro.get("disclosure_quality") or {}
+    conc = pro.get("concentration_exposure") or {}
+    pxy = pro.get("proxy_audit") or {}
+    qtraj = core.get("quarterly_trajectory") or {}
+    dmw = core.get("debt_maturity_wall") or {}
     alt = pro.get("alt_data") or {}
 
     redaction_map = build_blind_redaction_map(payload) if blind_mode else {"blind_mode": False, "legend": {}, "rules": []}
@@ -313,6 +317,8 @@ def build_interrogation_dossier_with_map(
         f"# SEC EDGAR Forensic Interrogation Dossier: {header_entity}",
         f"- **CIK**: `{header_cik}` | **SIC**: `{m.get('sic') or 'N/A'}` ({m.get('sic_description') or 'N/A'}) | **Identity Audit**: `BS=${ref.get('identity_bs_error', 0):.2f}`, `IS=${ref.get('identity_is_error', 0):.2f}`",
     ]
+    if core.get("as_of_date"):
+        sec_a.append(f"- **Point-in-Time As-Of**: `{core['as_of_date']}` (strict zero-lookahead cutoff)")
     if blind_mode:
         sec_a.append("- **Audit Mode**: Blinded (identifiers anonymized; do not guess ticker; cite Atomic IDs `[E#]`, `[D#]`, `[M#]`)")
 
@@ -417,6 +423,37 @@ def build_interrogation_dossier_with_map(
                 f"**Disclosure Quality & Governance**: Fog `{fog_s}{fog_d}` | 10-K Bloat `{_pct_s(disc_q.get('length_bloat_pct'))}` | ASC 606 Principal-Agent `{pa_flag}` | Principal RPT `{bool(disc_q.get('principal_rpt_flag'))}` | Poison Pill `{bool(disc_q.get('poison_pill_flag'))}` | Item 408(a) 10b5-1 Flag `{bool(disc_q.get('item_408_flag'))}`"
             )
         )
+    if dmw.get("available"):
+        cov_s = f"{dmw['near_term_cash_coverage']:.2f}x" if dmw.get("near_term_cash_coverage") is not None else "N/A"
+        sec_a.append(
+            emit_e(
+                f"**5Y Debt Maturity Wall (`{dmw.get('as_of_period_end')}`)**: Due <=12M `{_money_s(dmw.get('due_12m'))}` | Due <=24M `{_money_s(dmw.get('due_24m'))}` (`{_pct_s(dmw.get('pct_due_24m'))}` of sched.) | Cash Coverage `{cov_s}` | Wall Flag `{bool(dmw.get('maturity_wall_flag'))}`"
+            )
+        )
+    if qtraj.get("available") and qtraj.get("quarters"):
+        qlast = qtraj["quarters"][-1]
+        dso_s = f"{qlast['dso_days']:.1f}d" if qlast.get("dso_days") is not None else "N/A"
+        sec_a.append(
+            emit_e(
+                f"**Quarterly Inflection Trajectory ({qtraj.get('quarters_count')}Q, latest `{qlast.get('period_end')}`)**: Rev YoY `{_pct_s(qlast.get('rev_yoy'))}` | GM `{_pct_s(qlast.get('gm'))}` | DSO `{dso_s}` | Inflection Alerts `{'; '.join(qtraj.get('inflection_flags') or []) or 'None'}`"
+            )
+        )
+    if conc.get("available"):
+        c_s = f"{conc['max_single_customer_pct']:.1f}%" if conc.get("max_single_customer_pct") is not None else "N/A"
+        ch_s = f"{conc['china_max_pct']:.1f}%" if conc.get("china_max_pct") is not None else "N/A"
+        sec_a.append(
+            emit_e(
+                f"**Customer & Geo Concentration**: Max Customer `{c_s}` (`Flag: {bool(conc.get('single_customer_risk_flag'))}`) | China/TW `{ch_s}` (`Flag: {bool(conc.get('china_exposure_flag'))}`)"
+            )
+        )
+    if pxy.get("available"):
+        sop_s = f"{pxy['say_on_pay_approval_pct']:.1f}%" if pxy.get("say_on_pay_approval_pct") is not None else "N/A"
+        pr_s = f"{pxy['ceo_pay_ratio']}:1" if pxy.get("ceo_pay_ratio") is not None else "N/A"
+        sec_a.append(
+            emit_e(
+                f"**DEF 14A Proxy Governance (`{pxy.get('filing_date') or 'N/A'}`)**: Pledging `{bool(pxy.get('share_pledging_flag'))}` | Dual-Class `{bool(pxy.get('dual_class_flag'))}` | Staggered Board `{bool(pxy.get('staggered_board_flag'))}` | Say-on-Pay `{sop_s}` | Pay Ratio `{pr_s}` | Non-GAAP Bonus `{', '.join(pxy.get('nongaap_bonus_metrics') or []) or 'None'}` | Item 404 RPT `{bool(pxy.get('proxy_rpt_flag'))}`"
+            )
+        )
     if a10k.get("cfo_cao_departures"):
         for ce in a10k["cfo_cao_departures"][:2]:
             sec_a.append(emit_e(f"8-K 5.02 Exit [{ce['date']}]: {ce['excerpt'][:240]}", indent="  - "))
@@ -486,6 +523,23 @@ def build_interrogation_dossier_with_map(
         for sn in (disc_q.get("item_408_snippets") or [])[:2]:
             has_b = True
             sec_b.append(emit_d(f"`[ITEM 408(a) 10B5-1]` {sn}"))
+    if conc.get("available"):
+        for sn in (conc.get("customer_snippets") or [])[:2]:
+            has_b = True
+            sec_b.append(emit_d(f"`[CUSTOMER CONCENTRATION]` {sn}"))
+        for sn in (conc.get("geo_snippets") or [])[:2]:
+            has_b = True
+            sec_b.append(emit_d(f"`[GEO / CHINA EXPOSURE]` {sn}"))
+    if pxy.get("available"):
+        for sn in (pxy.get("share_pledging_snippets") or [])[:2]:
+            has_b = True
+            sec_b.append(emit_d(f"`[DEF 14A PLEDGING]` {sn}"))
+        for sn in (pxy.get("proxy_rpt_snippets") or [])[:2]:
+            has_b = True
+            sec_b.append(emit_d(f"`[DEF 14A ITEM 404 RPT]` {sn}"))
+        for gf in (pxy.get("governance_risk_flags") or [])[:3]:
+            has_b = True
+            sec_b.append(emit_d(f"`[DEF 14A GOVERNANCE]` {gf}"))
     if not has_b:
         reason = (diff_res or {}).get("reason") or "Two consecutive 10-K/20-F filings unavailable or --diff-10k not run."
         sec_b.append(emit_d(reason))

@@ -23,6 +23,8 @@ from edgar_client import (
     fetch_company_facts,
     fetch_market_quote,
     fetch_submissions,
+    filter_company_facts_as_of,
+    filter_submissions_as_of,
     resolve_entity,
 )
 
@@ -1648,13 +1650,17 @@ def analyze_ticker(
     use_ttm: bool = False,
     ads_ratio: float = 1.0,
     skip_quote: bool = False,
+    as_of_date: str | None = None,
     use_cache: bool = True,
     cache_dir: Path | None = DEFAULT_CACHE_DIR,
 ) -> dict:
-    """Run full open-source Accounting Value & SEC EDGAR Forensic analysis for a US ticker or CIK."""
+    """Run full open-source Accounting Value & SEC EDGAR Forensic analysis (point-in-time bounded if as_of_date set)."""
     cik_info = resolve_entity(ticker, use_cache=use_cache, cache_dir=cache_dir)
     submissions = fetch_submissions(cik_info["cik10"], use_cache=use_cache, cache_dir=cache_dir)
     company_facts = fetch_company_facts(cik_info["cik10"], use_cache=use_cache, cache_dir=cache_dir)
+    if as_of_date:
+        submissions = filter_submissions_as_of(submissions, as_of_date)
+        company_facts = filter_company_facts_as_of(company_facts, as_of_date)
     metadata = extract_company_metadata(submissions, cik_info)
 
     quote_err = None
@@ -1680,7 +1686,9 @@ def analyze_ticker(
         quote = {"price": None, "currency": "USD"}
     else:
         try:
-            quote = fetch_market_quote(metadata["ticker"], use_cache=use_cache, cache_dir=cache_dir)
+            quote = fetch_market_quote(
+                metadata["ticker"], use_cache=use_cache, cache_dir=cache_dir, as_of_date=as_of_date
+            )
         except Exception as exc:
             quote_err = str(exc)
             quote = {"price": None, "currency": "USD"}
@@ -1726,7 +1734,7 @@ def analyze_ticker(
         is_financial_sector=metadata["is_financial_sector"],
         sic_int=metadata.get("sic_int"),
     )
-    sec_events = extract_sec_events(submissions, lookback_days=1095)
+    sec_events = extract_sec_events(submissions, lookback_days=1095, as_of_date=as_of_date)
     quant = compute_quant_diagnostics(
         annual,
         ref_rows,
@@ -1740,8 +1748,14 @@ def analyze_ticker(
         valuation,
         is_financial_sector=metadata["is_financial_sector"],
     )
+    debt_wall = (
+        {"available": False, "reason": "Excluded for Financial Sector (SIC 6000-6999)."}
+        if metadata["is_financial_sector"]
+        else (extracted.get("debt_maturity_wall") or {"available": False})
+    )
 
     return {
+        "as_of_date": as_of_date,
         "metadata": metadata,
         "quote": quote,
         "quote_error": quote_err,
@@ -1750,6 +1764,8 @@ def analyze_ticker(
         "currency_warning": extracted["currency_warning"],
         "ttm": extracted.get("ttm"),
         "q4_seasonality": extracted.get("q4_seasonality"),
+        "quarterly_trajectory": extracted.get("quarterly_trajectory"),
+        "debt_maturity_wall": debt_wall,
         "reformulated": [asdict(r) for r in ref_rows],
         "valuation": valuation,
         "intangible_capital": intangible_cap,
@@ -1776,8 +1792,9 @@ def format_markdown_report(res: dict) -> str:
     lines: list[str] = []
 
     lines.append(f"# Accounting Value & Forensic Screen: {m['name']} ({m['ticker']})")
+    as_of_s = f" | **As-Of (Point-in-Time)**: `{res['as_of_date']}`" if res.get("as_of_date") else ""
     lines.append(
-        f"- **CIK**: `{m['cik10']}` | **SIC**: `{m['sic'] or 'N/A'}` ({m['sic_description'] or 'Unknown'}) | **FY End**: `{m['fiscal_year_end'] or 'N/A'}`"
+        f"- **CIK**: `{m['cik10']}` | **SIC**: `{m['sic'] or 'N/A'}` ({m['sic_description'] or 'Unknown'}) | **FY End**: `{m['fiscal_year_end'] or 'N/A'}`{as_of_s}"
     )
     if m["is_financial_sector"]:
         lines.append(
@@ -2075,6 +2092,28 @@ def format_markdown_report(res: dict) -> str:
         for df in quant.get("diagnostic_flags", []):
             lines.append(f"  - **Diagnostic Alert**: {df}")
 
+    dmw = res.get("debt_maturity_wall") or {}
+    if dmw.get("available"):
+        wall_tag = " **[NEAR-TERM REFINANCING WALL]**" if dmw.get("maturity_wall_flag") else ""
+        cov_s = f"{dmw['near_term_cash_coverage']:.2f}x" if dmw.get("near_term_cash_coverage") is not None else "N/A"
+        lines.append(
+            f"- **5Y Debt Maturity Wall (`{dmw.get('as_of_period_end')}`)**: Due <=12M `{_fmt_money(dmw.get('due_12m'))}` | Due <=24M `{_fmt_money(dmw.get('due_24m'))}` (`{_fmt_pct(dmw.get('pct_due_24m'))}` of `{_fmt_money(dmw.get('total_scheduled'))}` sched.) | Liquid Cash Coverage = `{cov_s}`{wall_tag}"
+        )
+
+    qtraj = res.get("quarterly_trajectory") or {}
+    if qtraj.get("available") and qtraj.get("quarters"):
+        lines.append("\n### Quarterly Inflection Trajectory (Standalone Quarters w/ Derived Q4)")
+        lines.append("| Period End | Rev | Rev YoY | GM% | GM YoY | DSO (d) | DefRev YoY |")
+        lines.append("| :--- | ---: | ---: | ---: | ---: | ---: | ---: |")
+        for qr in qtraj["quarters"][-6:]:
+            q_lbl = f"{qr['period_end']}{'*' if qr.get('is_derived_q4') else ''}"
+            gm_d = f"{qr['gm_yoy_bps']:+.0f}bps" if qr.get("gm_yoy_bps") is not None else "N/A"
+            lines.append(
+                f"| {q_lbl} | {_fmt_money(qr.get('revenue'))} | {_fmt_pct(qr.get('rev_yoy'))} | {_fmt_pct(qr.get('gm'))} | {gm_d} | {_fmt_num(qr.get('dso_days'), 1)} | {_fmt_pct(qr.get('def_rev_yoy'))} |"
+            )
+        for qfl in qtraj.get("inflection_flags", []):
+            lines.append(f"- **Quarterly Inflection Alert**: {qfl}")
+
     lines.append(
         "\n> *Analytical Notice: Figures are derived deterministically from SEC EDGAR XBRL filings and market quotes. They indicate accounting quality and market-implied growth expectations — not an assertion of securities fraud or personalized investment advice.*"
     )
@@ -2097,6 +2136,7 @@ def main() -> int:
     parser.add_argument("--ads-ratio", type=float, default=1.0, help="Ordinary shares per ADS (e.g. 8 for BABA 20-F)")
     parser.add_argument("--years", type=int, default=6, help="Historical fiscal years to extract (default 6)")
     parser.add_argument("--no-quote", action="store_true", help="Skip live Yahoo Finance quote fetch (SEC EDGAR only)")
+    parser.add_argument("--as-of", default=None, help="Point-in-time historical cutoff YYYY-MM-DD (zero lookahead across SEC & prices)")
     parser.add_argument("--format", choices=["markdown", "json"], default="markdown")
     parser.add_argument("--no-cache", action="store_true", help="Disable local HTTP cache")
     args = parser.parse_args()
@@ -2114,6 +2154,7 @@ def main() -> int:
         use_ttm=args.use_ttm,
         ads_ratio=args.ads_ratio,
         skip_quote=args.no_quote,
+        as_of_date=args.as_of,
         use_cache=not args.no_cache,
         cache_dir=DEFAULT_CACHE_DIR,
     )

@@ -34,7 +34,8 @@ Useful flags:
 - `--use-ttm`: anchor `E_1` on latest `10-Q` Trailing Twelve Months Net Income.
 - `--ads-ratio FLOAT`: ordinary-shares-per-ADS divisor for foreign `20-F` filers (e.g., `8` for `BABA`).
 - `--cik CIK`: resolve delisted or acquired issuers directly by SEC CIK.
-- `--price FLOAT` / `--no-quote`: supply an offline price or run purely on SEC EDGAR filings.
+- `--as-of YYYY-MM-DD`: point-in-time historical cutoff filtering `companyfacts` (`filed` & `end <= as_of`), SEC submissions, Form 4 transactions, and Yahoo Finance price bars to zero lookahead bias (supported on both `value_engine.py` and `xray_engine.py`).
+- `--no-quote`: run purely on SEC EDGAR filings.
 - `--required-return 0.09` / `--enterprise-return 0.08` / `--risk-free-rate 0.043` / `--forward-ni FLOAT`.
 
 ### 2. Full Institutional X-Ray + Real Public Alt-Data (`xray_engine.py`)
@@ -43,7 +44,8 @@ python3 <skill_dir>/scripts/xray_engine.py TICKER --mode both --alt-data
 ```
 Additional flags:
 - `--use-ttm`: anchor `E_1` AND 5-year Scenario Lattice pro-formas on latest `10-Q` Trailing Twelve Months performance.
-- `--diff-10k`: slice 9 high-risk 10-K/20-F sections (including Critical Audit Matters & Predecessor Re-Audits) across 2 consecutive fiscal years, compare `Exhibit 21` subsidiary/offshore schedules, score Disclosure Quality & Governance (Gunning Fog drift, XBRL tags, ASC 606 Principal-vs-Agent, Principal RPT, Poison Pills, SEC Item 408(a)), and scan up to 3 `8-K Item 2.02` releases for multi-quarter Non-GAAP exclusion persistence (`--transcript PATH` also compares local call notes).
+- `--diff-10k`: slice 9 high-risk 10-K/20-F sections (including signature-bounded Critical Audit Matters & Predecessor Re-Audits) across 2 consecutive fiscal years, extract customer & China/Taiwan concentration, audit the latest `DEF 14A` proxy statement (`--proxy-audit`), compare `Exhibit 21` subsidiary/offshore schedules, score Disclosure Quality & Governance (Gunning Fog drift, XBRL tags, ASC 606 Principal-vs-Agent, Principal RPT, Poison Pills, SEC Item 408(a)), and scan up to 3 `8-K Item 2.02` releases for multi-quarter Non-GAAP exclusion persistence (`--transcript PATH` also compares local call notes).
+- `--proxy-audit` / `--as-of YYYY-MM-DD`: audit `DEF 14A` independently (`share pledging`, `dual-class`/`staggered`/`tax-gross-up`, `Non-GAAP bonus`, `Say-on-Pay`, `CEO Pay Ratio`, `Item 404 RPT`), or run full historical backtests at any past cutoff date (standalone 8-quarter inflection trajectory + 5Y XBRL debt maturity wall included automatically).
 - `--option-pv-b FLOAT` / `--option-capex-b FLOAT` / `--option-years 5.0` / `--option-vol 0.50` / `--option-prob 1.0`: parameterize unrecorded Black-Scholes / rNPV real-option boundaries alongside automatic break-even revenue/NI hurdles.
 - `--dossier` / `--blind-mode` / `--dossier-out PATH`: build a bounded Forensic Interrogation Dossier tagged with Atomic Provenance IDs (`[E#]`, `[D#]`, `[M#]`, automatically enabling `--diff-10k`) grounded in [interrogation-protocol.md](./references/interrogation-protocol.md). Pass `--blind-mode` to redact ticker, company name, CIK, and insider names to eliminate model memorization bias (`--llm-audit` runs unattended via OpenAI-compatible `OPENAI_API_KEY` and unmasks results post-audit).
 - `--mode both|long|short`: tailor diligence output.

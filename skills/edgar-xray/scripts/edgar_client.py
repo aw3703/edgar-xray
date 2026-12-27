@@ -220,15 +220,26 @@ def fetch_market_quote(
     ticker: str,
     use_cache: bool = True,
     cache_dir: Path | None = DEFAULT_CACHE_DIR,
+    as_of_date: str | None = None,
 ) -> dict:
-    """Fetch current price, 52-week range, 6M return, and realized volatility from Yahoo Finance."""
+    """Fetch price, range, 6M return, ADTV, and realized vol (point-in-time bounded if as_of_date is set)."""
     sym = urllib.parse.quote(ticker.strip().upper().replace(".", "-"))
-    url = f"https://query1.finance.yahoo.com/v8/finance/chart/{sym}?range=6mo&interval=1d"
+    as_of_dt = _parse_iso_date(as_of_date) if as_of_date else None
+    if as_of_date and as_of_dt is None:
+        raise ValueError(f"Invalid --as-of date '{as_of_date}'; expected YYYY-MM-DD.")
+    if as_of_dt is not None:
+        p1 = int(datetime.combine(as_of_dt - timedelta(days=190), datetime.min.time(), tzinfo=timezone.utc).timestamp())
+        p2 = int(datetime.combine(as_of_dt + timedelta(days=1), datetime.min.time(), tzinfo=timezone.utc).timestamp())
+        url = f"https://query1.finance.yahoo.com/v8/finance/chart/{sym}?period1={p1}&period2={p2}&interval=1d"
+        cache_ttl = 86400
+    else:
+        url = f"https://query1.finance.yahoo.com/v8/finance/chart/{sym}?range=6mo&interval=1d"
+        cache_ttl = 300
     data = _http_get_json(
         url,
         headers={"User-Agent": "Mozilla/5.0"},
         cache_dir=cache_dir,
-        ttl_seconds=300,
+        ttl_seconds=cache_ttl,
         use_cache=use_cache,
         is_sec=False,
     )
@@ -237,13 +248,36 @@ def fetch_market_quote(
         raise ValueError(f"No market chart data returned for {ticker}")
     res = results[0]
     meta = res.get("meta", {})
-    price = meta.get("regularMarketPrice")
+    timestamps = res.get("timestamp") or []
     closes_raw = (res.get("indicators", {}).get("quote") or [{}])[0].get("close") or []
     vols_raw = (res.get("indicators", {}).get("quote") or [{}])[0].get("volume") or []
-    closes = [float(c) for c in closes_raw if c is not None and float(c) > 0]
 
-    if price is None and closes:
+    if as_of_dt is not None:
+        filt_c: list[float | None] = []
+        filt_v: list[float | None] = []
+        for idx, close_val in enumerate(closes_raw):
+            ts = timestamps[idx] if idx < len(timestamps) else None
+            if ts is not None:
+                bar_dt = datetime.fromtimestamp(int(ts), tz=timezone.utc).date()
+                if bar_dt > as_of_dt:
+                    continue
+            filt_c.append(close_val)
+            filt_v.append(vols_raw[idx] if idx < len(vols_raw) else None)
+        closes_raw = filt_c
+        vols_raw = filt_v
+        closes = [float(c) for c in closes_raw if c is not None and float(c) > 0]
+        if not closes:
+            raise ValueError(f"No market bars found for {ticker} on or before {as_of_dt.isoformat()}")
         price = closes[-1]
+        high_52w = max(closes)
+        low_52w = min(closes)
+    else:
+        price = meta.get("regularMarketPrice")
+        closes = [float(c) for c in closes_raw if c is not None and float(c) > 0]
+        if price is None and closes:
+            price = closes[-1]
+        high_52w = meta.get("fiftyTwoWeekHigh")
+        low_52w = meta.get("fiftyTwoWeekLow")
 
     valid_dv_pairs = [
         (float(c), float(v))
@@ -267,8 +301,6 @@ def fetch_market_quote(
             else:
                 liquidity_tier = "Illiquid / Micro-Liquidity (<$5M ADTV — high exit & squeeze hazard)"
 
-    high_52w = meta.get("fiftyTwoWeekHigh")
-    low_52w = meta.get("fiftyTwoWeekLow")
     pct_from_high = None
     if price and high_52w and float(high_52w) > 0:
         pct_from_high = (float(price) - float(high_52w)) / float(high_52w)
@@ -371,15 +403,24 @@ def fetch_dated_log_returns(
     ticker: str,
     use_cache: bool = True,
     cache_dir: Path | None = DEFAULT_CACHE_DIR,
+    as_of_date: str | None = None,
 ) -> dict[str, float]:
-    """Fetch 6-month daily dated log returns reusing cached Yahoo Finance chart responses."""
+    """Fetch 6-month daily dated log returns (bounded by as_of_date when supplied)."""
     sym = urllib.parse.quote(ticker.strip().upper().replace(".", "-"))
-    url = f"https://query1.finance.yahoo.com/v8/finance/chart/{sym}?range=6mo&interval=1d"
+    as_of_dt = _parse_iso_date(as_of_date) if as_of_date else None
+    if as_of_dt is not None:
+        p1 = int(datetime.combine(as_of_dt - timedelta(days=190), datetime.min.time(), tzinfo=timezone.utc).timestamp())
+        p2 = int(datetime.combine(as_of_dt + timedelta(days=1), datetime.min.time(), tzinfo=timezone.utc).timestamp())
+        url = f"https://query1.finance.yahoo.com/v8/finance/chart/{sym}?period1={p1}&period2={p2}&interval=1d"
+        ttl_s = 86400
+    else:
+        url = f"https://query1.finance.yahoo.com/v8/finance/chart/{sym}?range=6mo&interval=1d"
+        ttl_s = 300
     data = _http_get_json(
         url,
         headers={"User-Agent": "Mozilla/5.0"},
         cache_dir=cache_dir,
-        ttl_seconds=300,
+        ttl_seconds=ttl_s,
         use_cache=use_cache,
         is_sec=False,
     )
@@ -396,8 +437,10 @@ def fetch_dated_log_returns(
         c = float(close_val)
         if c <= 0.0:
             continue
-        dt_str = datetime.fromtimestamp(int(ts), tz=timezone.utc).strftime("%Y-%m-%d")
-        series.append((dt_str, c))
+        dt_obj = datetime.fromtimestamp(int(ts), tz=timezone.utc).date()
+        if as_of_dt is not None and dt_obj > as_of_dt:
+            continue
+        series.append((dt_obj.strftime("%Y-%m-%d"), c))
     dated_returns: dict[str, float] = {}
     for i in range(1, len(series)):
         dt_i, c_i = series[i]
@@ -405,6 +448,72 @@ def fetch_dated_log_returns(
         if c_prev > 0.0:
             dated_returns[dt_i] = math.log(c_i / c_prev)
     return dated_returns
+
+
+def filter_company_facts_as_of(company_facts: dict, as_of_date: str | None) -> dict:
+    """Filter SEC companyfacts strictly to observations filed and ended on or before as_of_date."""
+    if not as_of_date or not company_facts:
+        return company_facts
+    cutoff_dt = _parse_iso_date(as_of_date)
+    if cutoff_dt is None:
+        raise ValueError(f"Invalid --as-of date '{as_of_date}'; expected YYYY-MM-DD.")
+    cutoff_str = cutoff_dt.isoformat()
+    out_facts: dict = {}
+    for tax, tax_dict in (company_facts.get("facts") or {}).items():
+        if not isinstance(tax_dict, dict):
+            continue
+        out_tax: dict = {}
+        for tag, tag_obj in tax_dict.items():
+            if not isinstance(tag_obj, dict):
+                continue
+            out_units: dict = {}
+            for unit_name, obs_list in (tag_obj.get("units") or {}).items():
+                if not isinstance(obs_list, list):
+                    continue
+                kept = [
+                    it
+                    for it in obs_list
+                    if isinstance(it, dict)
+                    and (not it.get("filed") or str(it["filed"])[:10] <= cutoff_str)
+                    and (not it.get("end") or str(it["end"])[:10] <= cutoff_str)
+                ]
+                if kept:
+                    out_units[unit_name] = kept
+            if out_units:
+                new_tag = dict(tag_obj)
+                new_tag["units"] = out_units
+                out_tax[tag] = new_tag
+        if out_tax:
+            out_facts[tax] = out_tax
+    res = dict(company_facts)
+    res["facts"] = out_facts
+    return res
+
+
+def filter_submissions_as_of(submissions: dict, as_of_date: str | None) -> dict:
+    """Filter SEC submissions parallel arrays to retain only filings dated on or before as_of_date."""
+    if not as_of_date or not submissions:
+        return submissions
+    cutoff_dt = _parse_iso_date(as_of_date)
+    if cutoff_dt is None:
+        raise ValueError(f"Invalid --as-of date '{as_of_date}'; expected YYYY-MM-DD.")
+    cutoff_str = cutoff_dt.isoformat()
+    filings = submissions.get("filings") or {}
+    rec = filings.get("recent") or {}
+    dates = rec.get("filingDate") or []
+    keep_idx = [i for i, d in enumerate(dates) if d and str(d)[:10] <= cutoff_str]
+    new_rec: dict = {}
+    n_dates = len(dates)
+    for k, v in rec.items():
+        if isinstance(v, list) and len(v) == n_dates:
+            new_rec[k] = [v[i] for i in keep_idx]
+        else:
+            new_rec[k] = v
+    new_filings = dict(filings)
+    new_filings["recent"] = new_rec
+    out = dict(submissions)
+    out["filings"] = new_filings
+    return out
 
 
 def extract_company_metadata(submissions: dict, cik_info: dict) -> dict:
@@ -1209,6 +1318,8 @@ def extract_annual_series(company_facts: dict, max_years: int = 8) -> dict:
 
     ttm_snapshot = extract_ttm_snapshot(facts_root, annual_records, locked_unit=locked_unit)
     q4_share_info = extract_q4_revenue_shares(facts_root, annual_records, locked_unit=locked_unit)
+    quarterly_traj = extract_quarterly_trajectory(facts_root, annual_records, locked_unit=locked_unit)
+    debt_wall = extract_debt_maturity_wall(facts_root, annual_records, locked_unit=locked_unit)
 
     return {
         "annual": annual_records,
@@ -1220,6 +1331,8 @@ def extract_annual_series(company_facts: dict, max_years: int = 8) -> dict:
         "currency_warning": currency_warning,
         "ttm": ttm_snapshot,
         "q4_seasonality": q4_share_info,
+        "quarterly_trajectory": quarterly_traj,
+        "debt_maturity_wall": debt_wall,
     }
 
 
@@ -1488,15 +1601,313 @@ def extract_q4_revenue_shares(
     }
 
 
-def extract_sec_events(submissions: dict, lookback_days: int = 1095) -> dict:
-    """Scan SEC submissions for 8-K audit/restatement/CFO events, late filings, shelf offerings, and comment letters."""
+def extract_quarterly_trajectory(
+    facts_root: dict,
+    annual_records: list[dict],
+    locked_unit: str = "USD",
+    max_quarters: int = 8,
+) -> dict:
+    """Reconstruct up to 8 consecutive standalone quarters (with derived Q4 = FY - 9M YTD) & detect inflections."""
+    if not annual_records:
+        return {"available": False, "reason": "No annual records available."}
+
+    q_maps: dict[str, dict[tuple[str, int], float]] = {}
+    ytd9_maps: dict[str, dict[tuple[str, int], float]] = {}
+    for concept in ("revenue", "cogs", "gross_profit", "operating_income", "net_income", "sbc"):
+        q_maps[concept] = _pick_quarterly_or_ytd_map(facts_root, FLOW_CONCEPT_TAGS[concept], locked_unit, 70, 115)
+        ytd9_maps[concept] = _pick_quarterly_or_ytd_map(facts_root, FLOW_CONCEPT_TAGS[concept], locked_unit, 240, 295)
+
+    def _instant_bs_near(concept: str, target_dt: date, tol_days: int = 15) -> float | None:
+        for tax, tag in INSTANT_CONCEPT_TAGS.get(concept, []):
+            tag_obj = facts_root.get(tax, {}).get(tag)
+            if not tag_obj:
+                continue
+            _, obs = _select_unit(tag_obj.get("units", {}), locked_unit, strict_unit=True)
+            best_diff = tol_days + 1
+            best_item = None
+            for it in obs:
+                if str(it.get("form", "")).upper() not in QUARTERLY_OR_ANNUAL_FORMS or it.get("start"):
+                    continue
+                e_dt = _parse_iso_date(it.get("end"))
+                if e_dt is None or it.get("val") is None:
+                    continue
+                diff = abs((e_dt - target_dt).days)
+                if diff <= tol_days:
+                    if best_item is None or diff < best_diff or (
+                        diff == best_diff and str(it.get("filed", "")) > str(best_item.get("filed", ""))
+                    ):
+                        best_diff = diff
+                        best_item = it
+            if best_item is not None:
+                return float(best_item["val"])
+        return None
+
+    # Gather standalone Q ends from 10-Q revenue
+    by_end: dict[str, dict] = {}
+    for (end_str, _dur), rev_val in q_maps["revenue"].items():
+        if rev_val is None:
+            continue
+        q_dt = _parse_iso_date(end_str)
+        if q_dt is None:
+            continue
+        rec: dict = {"period_end": end_str, "is_derived_q4": False, "revenue": float(rev_val)}
+        for concept in ("cogs", "gross_profit", "operating_income", "net_income", "sbc"):
+            best_v = None
+            for (e_s, _d), v in q_maps[concept].items():
+                e_dt = _parse_iso_date(e_s)
+                if e_dt and abs((e_dt - q_dt).days) <= 7:
+                    best_v = float(v)
+                    break
+            rec[concept] = best_v
+        if rec["gross_profit"] is None and rec["cogs"] is not None:
+            rec["gross_profit"] = rec["revenue"] - rec["cogs"]
+        by_end[end_str] = rec
+
+    # Derive standalone Q4 = FY - 9M YTD for each FY where standalone Q4 was not already tagged
+    def _find_9m_near(fmap: dict[tuple[str, int], float], target_9m: date) -> float | None:
+        best_v = None
+        best_d = 23
+        for (e_s, dur), v in fmap.items():
+            e_dt = _parse_iso_date(e_s)
+            if e_dt is None:
+                continue
+            d = abs((e_dt - target_9m).days)
+            if d <= 22 and 240 <= dur <= 295 and d < best_d:
+                best_d = d
+                best_v = float(v)
+        return best_v
+
+    for a_rec in annual_records[-4:]:
+        fy_end = a_rec.get("period_end")
+        fy_dt = _parse_iso_date(fy_end)
+        fy_rev = a_rec.get("revenue")
+        if fy_dt is None or fy_rev is None:
+            continue
+        if any(abs((_parse_iso_date(k) - fy_dt).days) <= 15 for k in by_end if _parse_iso_date(k)):
+            continue
+        target_9m = fy_dt - timedelta(days=91)
+        ytd9_rev = _find_9m_near(ytd9_maps["revenue"], target_9m)
+        if ytd9_rev is None:
+            continue
+        q4_rev = float(fy_rev) - ytd9_rev
+        rec = {
+            "period_end": fy_end,
+            "is_derived_q4": True,
+            "revenue": q4_rev,
+            "fy_fallback": a_rec,
+        }
+        for concept in ("cogs", "gross_profit", "operating_income", "net_income", "sbc"):
+            fy_v = a_rec.get(concept)
+            y9_v = _find_9m_near(ytd9_maps[concept], target_9m)
+            rec[concept] = (float(fy_v) - y9_v) if (fy_v is not None and y9_v is not None) else None
+        if rec["gross_profit"] is None and rec["cogs"] is not None:
+            rec["gross_profit"] = q4_rev - rec["cogs"]
+        by_end[fy_end] = rec
+
+    if len(by_end) < 3:
+        return {"available": False, "reason": "Fewer than 3 standalone quarterly periods found."}
+
+    # Sort ascending and deduplicate quarters within <=25 days (preferring non-derived standalone Q)
+    raw_sorted = [by_end[k] for k in sorted(by_end.keys())]
+    deduped: list[dict] = []
+    for item in raw_sorted:
+        dt_i = _parse_iso_date(item["period_end"])
+        if deduped and dt_i:
+            dt_prev = _parse_iso_date(deduped[-1]["period_end"])
+            if dt_prev and abs((dt_i - dt_prev).days) <= 25:
+                if deduped[-1].get("is_derived_q4") and not item.get("is_derived_q4"):
+                    deduped[-1] = item
+                continue
+        deduped.append(item)
+
+    window = deduped[-(max_quarters + 5):]
+    # Populate balance-sheet snapshots and ratios
+    for row in window:
+        q_dt = _parse_iso_date(row["period_end"])
+        fb = row.pop("fy_fallback", None) or {}
+        ar = _instant_bs_near("receivables", q_dt) if q_dt else None
+        inv = _instant_bs_near("inventory", q_dt) if q_dt else None
+        def_rev = _instant_bs_near("deferred_revenue_total", q_dt) if q_dt else None
+        if ar is None:
+            ar = fb.get("receivables")
+        if inv is None:
+            inv = fb.get("inventory")
+        if def_rev is None:
+            def_rev = fb.get("deferred_revenue_total")
+        rev = row["revenue"]
+        gp = row.get("gross_profit")
+        cogs = row.get("cogs")
+        opinc = row.get("operating_income")
+        sbc = row.get("sbc")
+        row["gm"] = (gp / rev) if (gp is not None and rev and rev > 0) else None
+        row["opm"] = (opinc / rev) if (opinc is not None and rev and rev > 0) else None
+        row["sbc_pct_rev"] = (sbc / rev) if (sbc is not None and rev and rev > 0) else None
+        row["dso_days"] = (ar / rev) * 91.25 if (ar is not None and rev and rev > 0) else None
+        row["dsi_days"] = (inv / cogs) * 91.25 if (inv is not None and cogs and cogs > 0) else None
+        row["deferred_rev"] = def_rev
+        row["rev_yoy"] = None
+        row["gm_yoy_bps"] = None
+        row["def_rev_yoy"] = None
+        row["dso_yoy_delta"] = None
+
+    # Link prior-year same quarter (340..390 days back)
+    for i, cur in enumerate(window):
+        c_dt = _parse_iso_date(cur["period_end"])
+        if c_dt is None:
+            continue
+        prior = None
+        best_gap = 999
+        for j in range(i):
+            p_dt = _parse_iso_date(window[j]["period_end"])
+            if p_dt is None:
+                continue
+            gap = abs((c_dt - p_dt).days - 365)
+            if gap <= 25 and gap < best_gap:
+                best_gap = gap
+                prior = window[j]
+        if prior is not None:
+            if prior["revenue"] and abs(prior["revenue"]) > 1e-6:
+                cur["rev_yoy"] = (cur["revenue"] - prior["revenue"]) / abs(prior["revenue"])
+            if cur["gm"] is not None and prior["gm"] is not None:
+                cur["gm_yoy_bps"] = (cur["gm"] - prior["gm"]) * 10000.0
+            if cur["deferred_rev"] is not None and prior["deferred_rev"] and abs(prior["deferred_rev"]) > 1e-6:
+                cur["def_rev_yoy"] = (cur["deferred_rev"] - prior["deferred_rev"]) / abs(prior["deferred_rev"])
+            if cur["dso_days"] is not None and prior["dso_days"] is not None:
+                cur["dso_yoy_delta"] = cur["dso_days"] - prior["dso_days"]
+
+    final_q = window[-max_quarters:]
+    inflection_flags: list[str] = []
+
+    yoy_seq = [q["rev_yoy"] for q in final_q if q.get("rev_yoy") is not None]
+    rev_decel_streak = bool(
+        len(yoy_seq) >= 3
+        and yoy_seq[-1] < yoy_seq[-2] < yoy_seq[-3]
+        and (yoy_seq[-3] - yoy_seq[-1]) >= 0.03
+    )
+    if rev_decel_streak:
+        inflection_flags.append(
+            f"Quarterly Revenue Deceleration Streak: YoY growth slowed across 3 consecutive quarters ({yoy_seq[-3]:+.1%} -> {yoy_seq[-2]:+.1%} -> {yoy_seq[-1]:+.1%})."
+        )
+
+    gm_seq = [q["gm"] for q in final_q if q.get("gm") is not None]
+    gm_comp_streak = bool(
+        len(gm_seq) >= 3
+        and gm_seq[-1] < gm_seq[-2] < gm_seq[-3]
+        and (gm_seq[-3] - gm_seq[-1]) >= 0.015
+    )
+    if gm_comp_streak:
+        inflection_flags.append(
+            f"Quarterly Gross Margin Compression Streak: GM narrowed across 3 consecutive quarters ({gm_seq[-3]:.1%} -> {gm_seq[-2]:.1%} -> {gm_seq[-1]:.1%})."
+        )
+
+    dso_exp_alert = False
+    latest_dso_delta = final_q[-1].get("dso_yoy_delta") if final_q else None
+    if latest_dso_delta is None and final_q and final_q[-1].get("dso_days") is not None:
+        dso_list = [q["dso_days"] for q in final_q[:-1] if q.get("dso_days") is not None]
+        if dso_list:
+            latest_dso_delta = final_q[-1]["dso_days"] - dso_list[0]
+    if latest_dso_delta is not None and latest_dso_delta >= 10.0 and final_q[-1].get("dso_days") is not None:
+        dso_exp_alert = True
+        inflection_flags.append(
+            f"Quarterly DSO Expansion: Latest-Q DSO widened {latest_dso_delta:+.1f}d to {final_q[-1]['dso_days']:.1f}d."
+        )
+
+    return {
+        "available": len(final_q) >= 3,
+        "quarters_count": len(final_q),
+        "quarters": final_q,
+        "rev_deceleration_streak": rev_decel_streak,
+        "gm_compression_streak": gm_comp_streak,
+        "dso_expansion_alert": dso_exp_alert,
+        "latest_q_dso_yoy_delta": latest_dso_delta,
+        "inflection_flags": inflection_flags,
+    }
+
+
+def extract_debt_maturity_wall(
+    facts_root: dict,
+    annual_records: list[dict],
+    locked_unit: str = "USD",
+) -> dict:
+    """Extract 5Y contractual principal debt maturities with strict period-end freshness guardrail."""
+    if not annual_records:
+        return {"available": False, "reason": "No annual baseline available."}
+    latest_fy = annual_records[-1]
+    latest_dt = _parse_iso_date(latest_fy.get("period_end"))
+    if latest_dt is None:
+        return {"available": False, "reason": "Invalid latest annual period end."}
+
+    usg = facts_root.get("us-gaap") or {}
+    tag_map = {
+        "y1": "LongTermDebtMaturitiesRepaymentsOfPrincipalInNextTwelveMonths",
+        "y2": "LongTermDebtMaturitiesRepaymentsOfPrincipalInYearTwo",
+        "y3": "LongTermDebtMaturitiesRepaymentsOfPrincipalInYearThree",
+        "y4": "LongTermDebtMaturitiesRepaymentsOfPrincipalInYearFour",
+        "y5": "LongTermDebtMaturitiesRepaymentsOfPrincipalInYearFive",
+        "after_y5": "LongTermDebtMaturitiesRepaymentsOfPrincipalAfterYearFive",
+    }
+
+    buckets: dict[str, float | None] = {}
+    for k, tag in tag_map.items():
+        tag_obj = usg.get(tag)
+        if not tag_obj:
+            buckets[k] = None
+            continue
+        _, obs = _select_unit(tag_obj.get("units", {}), locked_unit, strict_unit=True)
+        cands: list[tuple[int, str, float]] = []
+        for it in obs:
+            if str(it.get("form", "")).upper() not in ANNUAL_FORMS:
+                continue
+            e_dt = _parse_iso_date(it.get("end"))
+            val = it.get("val")
+            if e_dt is None or val is None:
+                continue
+            diff = abs((e_dt - latest_dt).days)
+            if diff <= 45:
+                cands.append((diff, str(it.get("filed") or ""), float(val)))
+        if cands:
+            cands.sort(key=lambda x: (-x[0], x[1]))
+            buckets[k] = max(0.0, cands[-1][2])
+        else:
+            buckets[k] = None
+
+    total_sched = sum(v for v in buckets.values() if v is not None)
+    if buckets["y1"] is None and buckets["y2"] is None and total_sched <= 0.0:
+        return {"available": False, "reason": "No current-period XBRL debt maturity schedule disclosed."}
+
+    due_12m = buckets["y1"] or 0.0
+    due_24m = (buckets["y1"] or 0.0) + (buckets["y2"] or 0.0)
+    pct_due_24m = (due_24m / total_sched) if total_sched > 0.0 else None
+    liquid_cash = float(latest_fy.get("financial_assets") or latest_fy.get("cash") or 0.0)
+    coverage = (liquid_cash / due_24m) if due_24m > 0.0 else None
+    wall_flag = bool(
+        due_24m > 0.0
+        and (due_24m > liquid_cash or (pct_due_24m is not None and pct_due_24m >= 0.40 and due_24m > 0.75 * liquid_cash))
+    )
+
+    return {
+        "available": True,
+        "as_of_period_end": latest_fy.get("period_end"),
+        "buckets": buckets,
+        "due_12m": due_12m,
+        "due_24m": due_24m,
+        "total_scheduled": total_sched,
+        "pct_due_24m": pct_due_24m,
+        "liquid_cash": liquid_cash,
+        "near_term_cash_coverage": coverage,
+        "maturity_wall_flag": wall_flag,
+    }
+
+
+def extract_sec_events(submissions: dict, lookback_days: int = 1095, as_of_date: str | None = None) -> dict:
+    """Scan SEC submissions for 8-K audit/restatement/CFO events, DEF 14A proxies, and Form 144 / SC 13D/13G."""
     rec = submissions.get("filings", {}).get("recent", {})
     forms = rec.get("form", [])
     dates = rec.get("filingDate", [])
     items_list = rec.get("items", [])
     accs = rec.get("accessionNumber", [])
     docs = rec.get("primaryDocument", [])
-    today = date.today()
+    today = _parse_iso_date(as_of_date) or date.today()
     cutoff = today - timedelta(days=lookback_days)
 
     high_risk_events: list[dict] = []
@@ -1504,6 +1915,7 @@ def extract_sec_events(submissions: dict, lookback_days: int = 1095) -> dict:
     comment_letters: list[dict] = []
     latest_annual_filing: dict | None = None
     recent_annual_filings: list[dict] = []
+    recent_proxy_filings: list[dict] = []
     _recent_annual_dates: list[date] = []
     recent_earnings_8ks: list[dict] = []
     has_seasoned_history = False
@@ -1517,9 +1929,18 @@ def extract_sec_events(submissions: dict, lookback_days: int = 1095) -> dict:
 
     for form, fdate, items, acc, doc in zip(forms, dates, items_list, accs, docs):
         dt = _parse_iso_date(fdate)
-        if dt is None:
+        if dt is None or dt > today:
             continue
         f_upper = str(form).upper()
+        if f_upper in {"DEF 14A", "DEF 14A/A"} and len(recent_proxy_filings) < 2 and doc:
+            recent_proxy_filings.append(
+                {
+                    "form": f_upper,
+                    "filing_date": fdate,
+                    "accession": acc,
+                    "primary_document": doc,
+                }
+            )
         if f_upper in {"10-K", "20-F"}:
             if (today - dt).days > 365:
                 has_seasoned_history = True
@@ -1662,6 +2083,7 @@ def extract_sec_events(submissions: dict, lookback_days: int = 1095) -> dict:
         "comment_letters_3y": comment_letters[:10],
         "latest_annual_filing": latest_annual_filing,
         "recent_annual_filings": recent_annual_filings,
+        "recent_proxy_filings": recent_proxy_filings,
         "recent_earnings_8ks": recent_earnings_8ks,
         "ipo_lockup": ipo_lockup,
         "ownership_alt_events": ownership_alt_events,
@@ -1841,14 +2263,16 @@ def fetch_recent_form4_transactions(
     lookback_days: int = 365,
     use_cache: bool = True,
     cache_dir: Path | None = DEFAULT_CACHE_DIR,
+    as_of_date: str | None = None,
 ) -> dict:
-    """Fetch and parse raw Form 4 XML filings within lookback_days."""
+    """Fetch and parse raw Form 4 XML filings within lookback_days up to as_of_date."""
     rec = submissions.get("filings", {}).get("recent", {})
     forms = rec.get("form", [])
     dates = rec.get("filingDate", [])
     accs = rec.get("accessionNumber", [])
     docs = rec.get("primaryDocument", [])
-    cutoff = date.today() - timedelta(days=lookback_days)
+    ref_today = _parse_iso_date(as_of_date) or date.today()
+    cutoff = ref_today - timedelta(days=lookback_days)
 
     parsed_filings = 0
     transactions: list[dict] = []
@@ -1857,7 +2281,7 @@ def fetch_recent_form4_transactions(
         if str(form).upper() != "4":
             continue
         dt = _parse_iso_date(fdate)
-        if dt is None or dt < cutoff:
+        if dt is None or dt < cutoff or dt > ref_today:
             continue
         if parsed_filings >= max_filings:
             break

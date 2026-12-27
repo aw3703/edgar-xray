@@ -33,11 +33,14 @@ from edgar_client import (  # noqa: E402
     fetch_market_quote,
     fetch_recent_form4_transactions,
     fetch_submissions,
+    filter_company_facts_as_of,
+    filter_submissions_as_of,
     lookup_cik,
     resolve_entity,
 )
 from filing_diff import (  # noqa: E402
     analyze_audit_report_signals,
+    analyze_concentration_exposure,
     analyze_disclosure_quality_and_governance,
     analyze_management_commentary,
     compare_exhibit_21,
@@ -50,6 +53,7 @@ from interrogation import (  # noqa: E402
     run_openai_compatible_audit,
     unmask_blind_text,
 )
+from proxy_audit import analyze_proxy_statement  # noqa: E402
 from real_options import compute_real_options_analysis  # noqa: E402
 from sector_models import compute_sector_diagnostics  # noqa: E402
 from value_engine import (  # noqa: E402
@@ -2122,6 +2126,8 @@ def run_xray_analysis(
     use_alt_data: bool = False,
     alt_data_all: bool = False,
     diff_10k: bool = False,
+    proxy_audit: bool = False,
+    as_of_date: str | None = None,
     transcript_path: str | None = None,
     option_pv_b: float | None = None,
     option_capex_b: float | None = None,
@@ -2131,10 +2137,13 @@ def run_xray_analysis(
     use_cache: bool = True,
     cache_dir: Path | None = DEFAULT_CACHE_DIR,
 ) -> dict:
-    """Execute complete Value Investing, Quantitative Diagnostics, Forensic, and Public Alt-Data pipeline."""
+    """Execute complete Value Investing, Quantitative Diagnostics, Forensic, Proxy, and Public Alt-Data pipeline."""
     cik_info = resolve_entity(ticker, use_cache=use_cache, cache_dir=cache_dir)
     submissions = fetch_submissions(cik_info["cik10"], use_cache=use_cache, cache_dir=cache_dir)
     company_facts = fetch_company_facts(cik_info["cik10"], use_cache=use_cache, cache_dir=cache_dir)
+    if as_of_date:
+        submissions = filter_submissions_as_of(submissions, as_of_date)
+        company_facts = filter_company_facts_as_of(company_facts, as_of_date)
     metadata = extract_company_metadata(submissions, cik_info)
 
     quote_err = None
@@ -2148,7 +2157,9 @@ def run_xray_analysis(
         quote = {"price": None, "currency": "USD"}
     else:
         try:
-            quote = fetch_market_quote(metadata["ticker"], use_cache=use_cache, cache_dir=cache_dir)
+            quote = fetch_market_quote(
+                metadata["ticker"], use_cache=use_cache, cache_dir=cache_dir, as_of_date=as_of_date
+            )
         except Exception as exc:
             quote_err = str(exc)
             quote = {"price": None, "currency": "USD"}
@@ -2195,7 +2206,7 @@ def run_xray_analysis(
         is_financial_sector=metadata["is_financial_sector"],
         sic_int=metadata.get("sic_int"),
     )
-    sec_events = extract_sec_events(submissions, lookback_days=1095)
+    sec_events = extract_sec_events(submissions, lookback_days=1095, as_of_date=as_of_date)
     quant = compute_quant_diagnostics(
         annual,
         ref_objs,
@@ -2212,8 +2223,14 @@ def run_xray_analysis(
     xbrl_tag_count = sum(
         len(ns_dict) for ns_dict in (company_facts.get("facts") or {}).values() if isinstance(ns_dict, dict)
     )
+    debt_wall = (
+        {"available": False, "reason": "Excluded for Financial Sector (SIC 6000-6999)."}
+        if metadata["is_financial_sector"]
+        else (extracted.get("debt_maturity_wall") or {"available": False})
+    )
 
     base_res = {
+        "as_of_date": as_of_date,
         "metadata": metadata,
         "quote": quote,
         "quote_error": quote_err,
@@ -2222,6 +2239,8 @@ def run_xray_analysis(
         "is_foreign_20f": extracted.get("is_foreign_20f", False),
         "ttm": extracted.get("ttm"),
         "q4_seasonality": extracted.get("q4_seasonality"),
+        "quarterly_trajectory": extracted.get("quarterly_trajectory"),
+        "debt_maturity_wall": debt_wall,
         "reformulated": ref_dicts,
         "valuation": valuation,
         "intangible_capital": intangible_cap,
@@ -2269,6 +2288,7 @@ def run_xray_analysis(
             lookback_days=365,
             use_cache=use_cache,
             cache_dir=cache_dir,
+            as_of_date=as_of_date,
         )
 
     if skip_peers:
@@ -2295,12 +2315,20 @@ def run_xray_analysis(
         metadata,
         sec_events,
         quote,
-        skip_external=not use_alt_data,
+        skip_external=(not use_alt_data) or bool(as_of_date),
         force_all=alt_data_all,
         skip_quote=skip_quote,
         use_cache=use_cache,
         cache_dir=cache_dir,
     )
+    if as_of_date and use_alt_data:
+        alt_data_res.setdefault("skipped_sources", []).append(
+            {
+                "name": "live_alt_data",
+                "source": "External Alt-Data APIs",
+                "reason": f"Disabled under --as-of {as_of_date} point-in-time mode to prevent future leakage.",
+            }
+        )
     sector_res = compute_sector_diagnostics(
         metadata,
         annual,
@@ -2328,6 +2356,8 @@ def run_xray_analysis(
     audit_report_sig: dict = {"available": False, "reason": "Skipped (--diff-10k not enabled)."}
     ex21_diff_res: dict = {"available": False, "reason": "Skipped (--diff-10k not enabled)."}
     disclosure_q_res: dict = {"available": False, "reason": "Skipped (--diff-10k not enabled)."}
+    concentration_res: dict = {"available": False, "reason": "Skipped (--diff-10k not enabled)."}
+    proxy_res: dict = {"available": False, "reason": "Skipped (--proxy-audit / --diff-10k not enabled)."}
     commentary_res: dict = {"available": False, "reason": "Skipped (--diff-10k not enabled)."}
     if diff_10k and not skip_10k:
         filings_2y = sec_events.get("recent_annual_filings") or []
@@ -2359,6 +2389,7 @@ def run_xray_analysis(
                 disclosure_q_res = analyze_disclosure_quality_and_governance(
                     clean_new, clean_old, xbrl_tag_count=xbrl_tag_count
                 )
+                concentration_res = analyze_concentration_exposure(clean_new, clean_old)
                 ex21_new = fetch_exhibit_21(
                     metadata["cik_int"], filings_2y[0], use_cache=use_cache, cache_dir=cache_dir
                 )
@@ -2383,6 +2414,7 @@ def run_xray_analysis(
                 disclosure_q_res = analyze_disclosure_quality_and_governance(
                     clean_new, None, xbrl_tag_count=xbrl_tag_count
                 )
+                concentration_res = analyze_concentration_exposure(clean_new, None)
                 ex21_new = fetch_exhibit_21(
                     metadata["cik_int"], filings_2y[0], use_cache=use_cache, cache_dir=cache_dir
                 )
@@ -2426,6 +2458,23 @@ def run_xray_analysis(
         except Exception as exc:
             commentary_res = {"available": False, "reason": f"Transcript analysis failed: {exc}"}
 
+    if (diff_10k or proxy_audit) and not skip_10k:
+        proxies = sec_events.get("recent_proxy_filings") or []
+        if proxies and proxies[0].get("primary_document"):
+            try:
+                raw_proxy = fetch_filing_text(
+                    metadata["cik_int"],
+                    proxies[0]["accession"],
+                    proxies[0]["primary_document"],
+                    use_cache=use_cache,
+                    cache_dir=cache_dir,
+                )
+                proxy_res = analyze_proxy_statement(raw_proxy, proxies[0])
+            except Exception as exc:
+                proxy_res = {"available": False, "reason": f"DEF 14A proxy audit failed: {exc}"}
+        else:
+            proxy_res = {"available": False, "reason": "No DEF 14A proxy statement found in submissions window."}
+
     playbook = compute_short_risk_playbook(
         base_res,
         q_s_res,
@@ -2456,6 +2505,8 @@ def run_xray_analysis(
             "audit_report_signals": audit_report_sig,
             "exhibit_21_diff": ex21_diff_res,
             "disclosure_quality": disclosure_q_res,
+            "concentration_exposure": concentration_res,
+            "proxy_audit": proxy_res,
             "filing_diff": filing_diff_res,
             "management_commentary": commentary_res,
             "form4_insiders": form4_res,
@@ -2540,6 +2591,7 @@ def run_watchlist_screen(
     deep: bool = False,
     skip_quote: bool = False,
     sort_by: str = "priority",
+    as_of_date: str | None = None,
     use_cache: bool = True,
     cache_dir: Path | None = DEFAULT_CACHE_DIR,
 ) -> dict:
@@ -2571,6 +2623,7 @@ def run_watchlist_screen(
                 skip_form4=not deep,
                 skip_peers=True,
                 use_alt_data=False,
+                as_of_date=as_of_date,
                 use_cache=use_cache,
                 cache_dir=cache_dir,
             )
@@ -2604,7 +2657,9 @@ def run_watchlist_screen(
                 vols[norm_t] = v6
             if not skip_quote:
                 try:
-                    rets = fetch_dated_log_returns(norm_t, use_cache=use_cache, cache_dir=cache_dir)
+                    rets = fetch_dated_log_returns(
+                        norm_t, use_cache=use_cache, cache_dir=cache_dir, as_of_date=as_of_date
+                    )
                     if rets:
                         return_series[norm_t] = rets
                 except Exception:
@@ -2744,8 +2799,9 @@ def format_xray_markdown(payload: dict) -> str:
 
     lines: list[str] = []
     lines.append(f"# EDGAR X-Ray Equity Diligence Report: {m['name']} ({m['ticker']})")
+    as_of_hdr = f" | **As-Of (Point-in-Time)**: `{core['as_of_date']}`" if core.get("as_of_date") else ""
     lines.append(
-        f"- **CIK**: `{m['cik10']}` | **SIC**: `{m['sic'] or 'N/A'}` ({m['sic_description'] or 'N/A'}) | **Mode**: `{payload['mode']}`"
+        f"- **CIK**: `{m['cik10']}` | **SIC**: `{m['sic'] or 'N/A'}` ({m['sic_description'] or 'N/A'}) | **Mode**: `{payload['mode']}`{as_of_hdr}"
     )
     if core.get("currency_warning"):
         lines.append(f"> **CURRENCY / ADR WARNING**: {core['currency_warning']}")
@@ -2896,6 +2952,28 @@ def format_xray_markdown(payload: dict) -> str:
             )
         for df in quant.get("diagnostic_flags", []):
             lines.append(f"  - **Diagnostic Alert**: {df}")
+
+    dmw = core.get("debt_maturity_wall") or {}
+    if dmw.get("available"):
+        wall_tag = " **[NEAR-TERM REFINANCING WALL]**" if dmw.get("maturity_wall_flag") else ""
+        cov_s = f"{dmw['near_term_cash_coverage']:.2f}x" if dmw.get("near_term_cash_coverage") is not None else "N/A"
+        lines.append(
+            f"- **5Y Debt Maturity Wall (`{dmw.get('as_of_period_end')}`)**: Due <=12M `{_fmt_money(dmw.get('due_12m'))}` | Due <=24M `{_fmt_money(dmw.get('due_24m'))}` (`{_fmt_pct(dmw.get('pct_due_24m'))}` of `{_fmt_money(dmw.get('total_scheduled'))}` sched.) | Liquid Cash Coverage = `{cov_s}`{wall_tag}"
+        )
+
+    qtraj = core.get("quarterly_trajectory") or {}
+    if qtraj.get("available") and qtraj.get("quarters"):
+        lines.append("\n### Quarterly Inflection Trajectory (Standalone Quarters w/ Derived Q4)")
+        lines.append("| Period End | Rev | Rev YoY | GM% | GM YoY | DSO (d) | DefRev YoY |")
+        lines.append("| :--- | ---: | ---: | ---: | ---: | ---: | ---: |")
+        for qr in qtraj["quarters"][-6:]:
+            q_lbl = f"{qr['period_end']}{'*' if qr.get('is_derived_q4') else ''}"
+            gm_d = f"{qr['gm_yoy_bps']:+.0f}bps" if qr.get("gm_yoy_bps") is not None else "N/A"
+            lines.append(
+                f"| {q_lbl} | {_fmt_money(qr.get('revenue'))} | {_fmt_pct(qr.get('rev_yoy'))} | {_fmt_pct(qr.get('gm'))} | {gm_d} | {_fmt_num(qr.get('dso_days'), 1)} | {_fmt_pct(qr.get('def_rev_yoy'))} |"
+            )
+        for qfl in qtraj.get("inflection_flags", []):
+            lines.append(f"- **Quarterly Inflection Alert**: {qfl}")
 
     sec_sp = pro.get("sector_specialization") or {}
     if sec_sp.get("available"):
@@ -3205,8 +3283,10 @@ def format_xray_markdown(payload: dict) -> str:
     audit_sig = pro.get("audit_report_signals") or {}
     ex21_diff = pro.get("exhibit_21_diff") or {}
     disc_q = pro.get("disclosure_quality") or {}
-    if any(d.get("available") for d in (audit_sig, ex21_diff, disc_q)):
-        lines.append("\n### PCAOB CAMs, Exhibit 21 Entities & Disclosure Quality")
+    conc = pro.get("concentration_exposure") or {}
+    pxy = pro.get("proxy_audit") or {}
+    if any(d.get("available") for d in (audit_sig, ex21_diff, disc_q, conc, pxy)):
+        lines.append("\n### PCAOB CAMs, Exhibit 21, Concentration, Proxy & Disclosure Quality")
         if audit_sig.get("available"):
             cam_tag = " **[NEW HIGH-RISK CAM]**" if audit_sig.get("new_high_risk_cam_flag") else ""
             re_tag = " **[PREDECESSOR RE-AUDIT]**" if audit_sig.get("re_audit_flag") else ""
@@ -3224,6 +3304,20 @@ def format_xray_markdown(payload: dict) -> str:
             lines.append(
                 f"- **Disclosure & Governance Checks**: Fog `{_fmt_num(disc_q.get('gunning_fog_latest'), 1)}` (`{_fmt_num(disc_q.get('gunning_fog_delta'), 1)}` YoY) | 10-K Bloat `{_fmt_pct(disc_q.get('length_bloat_pct'))}` | XBRL Tags `{disc_q.get('xbrl_tag_count') or 'N/A'}` | ASC 606 P-vs-A `{bool(pa_inf.get('detected'))}` | Principal RPT `{bool(disc_q.get('principal_rpt_flag'))}` | Poison Pill `{bool(disc_q.get('poison_pill_flag'))}` | Item 408(a) Alert `{bool(disc_q.get('item_408_flag'))}`"
             )
+        if conc.get("available"):
+            c_pct_s = f"{conc['max_single_customer_pct']:.1f}%" if conc.get("max_single_customer_pct") is not None else "N/A"
+            ch_pct_s = f"{conc['china_max_pct']:.1f}%" if conc.get("china_max_pct") is not None else "N/A"
+            lines.append(
+                f"- **Customer & Geopolitical Concentration**: Max Single Customer `{c_pct_s}` (`Flag: {bool(conc.get('single_customer_risk_flag'))}`) | China/TW Exposure `{ch_pct_s}` (`Flag: {bool(conc.get('china_exposure_flag'))}`)"
+            )
+        if pxy.get("available"):
+            sop_s = f"{pxy['say_on_pay_approval_pct']:.1f}%" if pxy.get("say_on_pay_approval_pct") is not None else "N/A"
+            pr_s = f"{pxy['ceo_pay_ratio']}:1" if pxy.get("ceo_pay_ratio") is not None else "N/A"
+            lines.append(
+                f"- **DEF 14A Proxy Governance Audit (`{pxy.get('filing_date') or 'N/A'}`)**: Pledging `{bool(pxy.get('share_pledging_flag'))}` | Dual-Class `{bool(pxy.get('dual_class_flag'))}` | Staggered Board `{bool(pxy.get('staggered_board_flag'))}` | Say-on-Pay `{sop_s}` | CEO Pay Ratio `{pr_s}` | Non-GAAP Bonus Metrics `{', '.join(pxy.get('nongaap_bonus_metrics') or []) or 'None'}` | Proxy Item 404 RPT `{bool(pxy.get('proxy_rpt_flag'))}`"
+            )
+            for gf in pxy.get("governance_risk_flags", []):
+                lines.append(f"  - **Proxy Flag**: {gf}")
 
     # 7. Form 4 Insiders & Real Public Alt-Data Signals
     lines.append("\n## 7. Form 4 Insiders & Public Alt-Data Verification")
@@ -3382,9 +3476,11 @@ def main() -> int:
     parser.add_argument("--use-ttm", action="store_true", help="Anchor E_1 on latest 10-Q TTM Net Income")
     parser.add_argument("--ads-ratio", type=float, default=1.0, help="Ordinary shares per ADS (e.g. 8 for BABA 20-F)")
     parser.add_argument("--no-quote", action="store_true", help="Skip live Yahoo Finance quote fetch (SEC EDGAR only)")
+    parser.add_argument("--as-of", default=None, help="Point-in-time historical cutoff YYYY-MM-DD (zero lookahead across SEC & prices)")
     parser.add_argument("--skip-10k", action="store_true")
     parser.add_argument("--skip-form4", action="store_true")
-    parser.add_argument("--diff-10k", action="store_true", help="Enable 2-year 10-K footnote diff and 8-K 2.02 earnings release cross-check")
+    parser.add_argument("--diff-10k", action="store_true", help="Enable 2-year 10-K footnote diff, DEF 14A proxy audit, and 8-K 2.02 cross-check")
+    parser.add_argument("--proxy-audit", action="store_true", help="Audit latest DEF 14A Proxy Statement for pledging, entrenchment, Non-GAAP bonuses, and Item 404 RPT")
     parser.add_argument("--transcript", default=None, help="Optional path to local earnings-call transcript (.txt/.md)")
     parser.add_argument("--option-pv-b", type=float, default=None, help="Real-option scenario PV ($B) for Black-Scholes / rNPV boundary pricer")
     parser.add_argument("--option-capex-b", type=float, default=None, help="Real-option exercise CapEx/R&D strike ($B; defaults to 25%% of PV)")
@@ -3420,6 +3516,7 @@ def main() -> int:
             deep=args.deep_watchlist,
             skip_quote=args.no_quote,
             sort_by=args.sort_by,
+            as_of_date=args.as_of,
             use_cache=not args.no_cache,
             cache_dir=DEFAULT_CACHE_DIR,
         )
@@ -3447,6 +3544,8 @@ def main() -> int:
                     use_alt_data=args.alt_data or args.alt_data_all,
                     alt_data_all=args.alt_data_all,
                     diff_10k=True,
+                    proxy_audit=True,
+                    as_of_date=args.as_of,
                     use_cache=not args.no_cache,
                     cache_dir=DEFAULT_CACHE_DIR,
                 )
@@ -3504,6 +3603,8 @@ def main() -> int:
         use_alt_data=args.alt_data or args.alt_data_all,
         alt_data_all=args.alt_data_all,
         diff_10k=enable_diff,
+        proxy_audit=bool(args.proxy_audit or enable_diff),
+        as_of_date=args.as_of,
         transcript_path=args.transcript,
         option_pv_b=args.option_pv_b,
         option_capex_b=args.option_capex_b,

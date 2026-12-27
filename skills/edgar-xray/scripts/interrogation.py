@@ -102,6 +102,21 @@ def _pct_s(v: float | None, digits: int = 1) -> str:
     return "N/A" if v is None else f"{v * 100:.{digits}f}%"
 
 
+def _mult_s(v: float | None, digits: int = 1) -> str:
+    return "N/A" if v is None else f"{v:.{digits}f}x"
+
+
+def _ps_s(v: float | None) -> str:
+    if v is None:
+        return "N/A"
+    s = "-" if v < 0 else ""
+    return f"{s}${abs(v):,.2f}"
+
+
+def _ps_sh_s(v: float | None) -> str:
+    return "N/A" if v is None else f"{_ps_s(v)}/sh"
+
+
 def _flex_phrase_regex(phrase: str) -> str:
     """Turn a multi-word company or person string into a flexible punctuation/whitespace word-boundary regex."""
     tokens = [re.escape(tok) for tok in re.split(r"[\s,./&\"“”'’`-]+", phrase.strip()) if tok]
@@ -240,6 +255,11 @@ def build_blind_redaction_map(payload: dict) -> dict:
                 clean_nm = re.sub(r"\s+", " ", nm).strip()
                 if clean_nm and clean_nm not in insider_names and len(clean_nm) >= 6:
                     insider_names.append(clean_nm)
+    sct_ceo = (pxy_pro.get("sct_ceo_comp") or {}).get("ceo_name")
+    if sct_ceo:
+        clean_ceo = re.sub(r"\s+", " ", str(sct_ceo)).strip()
+        if clean_ceo and clean_ceo not in insider_names and len(clean_ceo) >= 4:
+            insider_names.append(clean_ceo)
 
     for idx, nm in enumerate(insider_names, start=1):
         tag = f"[INSIDER_{idx}]"
@@ -314,6 +334,7 @@ def build_interrogation_dossier_with_map(
     disc_q = pro.get("disclosure_quality") or {}
     conc = pro.get("concentration_exposure") or {}
     pxy = pro.get("proxy_audit") or {}
+    seg_dis = pro.get("segment_disaggregation") or {}
     qtraj = core.get("quarterly_trajectory") or {}
     dmw = core.get("debt_maturity_wall") or {}
     alt = pro.get("alt_data") or {}
@@ -341,9 +362,11 @@ def build_interrogation_dossier_with_map(
 
     header_entity = "[TARGET_CO] ([TARGET_TICKER])" if blind_mode else f"{m['name']} ({m['ticker']})"
     header_cik = "[TARGET_CIK]" if blind_mode else m["cik10"]
+    bs_err = float(ref.get("identity_bs_error") or 0.0)
+    is_err = float(ref.get("identity_is_error") or 0.0)
     sec_a: list[str] = [
         f"# SEC EDGAR Forensic Interrogation Dossier: {header_entity}",
-        f"- **CIK**: `{header_cik}` | **SIC**: `{m.get('sic') or 'N/A'}` ({m.get('sic_description') or 'N/A'}) | **Identity Audit**: `BS=${ref.get('identity_bs_error', 0):.2f}`, `IS=${ref.get('identity_is_error', 0):.2f}`",
+        f"- **CIK**: `{header_cik}` | **SIC**: `{m.get('sic') or 'N/A'}` ({m.get('sic_description') or 'N/A'}) | **Identity Audit**: `BS=${bs_err:.2f}`, `IS=${is_err:.2f}`",
     ]
     if core.get("as_of_date"):
         sec_a.append(f"- **Point-in-Time As-Of**: `{core['as_of_date']}` (strict zero-lookahead cutoff)")
@@ -355,7 +378,7 @@ def build_interrogation_dossier_with_map(
         g_imp = _pct_s(val.get("g_implied"), 2)
         sec_a.append(
             emit_e(
-                f"**Valuation**: Price `${val['price']:,.2f}` | MktCap `{_money_s(val.get('market_cap'))}` | `P/E = {val.get('p_e', 0):.1f}x` | `V_no_growth = ${val.get('v_no_growth_per_share', 0):,.2f}/sh` | `Spec% = {_pct_s(val.get('speculation_weight_pct'))}` | `g_implied = {g_imp}`"
+                f"**Valuation**: Price `{_ps_s(val.get('price'))}` | MktCap `{_money_s(val.get('market_cap'))}` | `P/E = {_mult_s(val.get('p_e'), 1)}` | `V_no_growth = {_ps_sh_s(val.get('v_no_growth_per_share'))}` | `Spec% = {_pct_s(val.get('speculation_weight_pct'))}` | `g_implied = {g_imp}`"
             )
         )
     sec_a.append(
@@ -392,7 +415,7 @@ def build_interrogation_dossier_with_map(
     if ro.get("available"):
         sec_a.append(
             emit_e(
-                f"**Embedded Real Options**: Core Floor `${ro['core_floor_per_share']:,.2f}/sh` ({ro['core_floor_basis']}) | Embedded Option `{_money_s(ro['embedded_option_total_usd'])}` (`{_pct_s(ro['embedded_option_pct_mktcap'])}` MktCap, `{ro['option_regime']}`)"
+                f"**Embedded Real Options**: Core Floor `{_ps_sh_s(ro.get('core_floor_per_share'))}` ({ro.get('core_floor_basis', 'N/A')}) | Embedded Option `{_money_s(ro.get('embedded_option_total_usd'))}` (`{_pct_s(ro.get('embedded_option_pct_mktcap'))}` MktCap, `{ro.get('option_regime', 'N/A')}`)"
             )
         )
         if ro.get("hurdle_matrix"):
@@ -437,9 +460,10 @@ def build_interrogation_dossier_with_map(
         )
     if ex21_diff.get("available"):
         delta_s = f"`{ex21_diff['delta_count']:+d}`" if ex21_diff.get("delta_count") is not None else "`N/A`"
+        ex_lbl = "Exhibit 8.1 (20-F)" if "ex8" in str(ex21_diff.get("latest_filename") or "").lower() else "Exhibit 21"
         sec_a.append(
             emit_e(
-                f"**Exhibit 21 Legal Entity Footprint**: Subsidiaries `{ex21_diff.get('latest_count', 0)}` (YoY {delta_s}) | Offshore/Conduit Entities `{ex21_diff.get('offshore_latest', 0)}` (`{_pct_s(ex21_diff.get('offshore_share_latest'))}`) | Entity Bloat Flag `{bool(ex21_diff.get('subsidiary_bloat_flag'))}`"
+                f"**{ex_lbl} Legal Entity Footprint**: Subsidiaries `{ex21_diff.get('latest_count', 0)}` (YoY {delta_s}) | Offshore/Conduit Entities `{ex21_diff.get('offshore_latest', 0)}` (`{_pct_s(ex21_diff.get('offshore_share_latest'))}`) | Entity Bloat Flag `{bool(ex21_diff.get('subsidiary_bloat_flag'))}`"
             )
         )
     if disc_q.get("available"):
@@ -474,12 +498,28 @@ def build_interrogation_dossier_with_map(
                 f"**Customer & Geo Concentration**: Max Customer `{c_s}` (`Flag: {bool(conc.get('single_customer_risk_flag'))}`) | China/TW `{ch_s}` (`Flag: {bool(conc.get('china_exposure_flag'))}`)"
             )
         )
+    if seg_dis.get("available") and seg_dis.get("segments"):
+        seg_bits = ", ".join(
+            f"{sg['name']}={_money_s(sg.get('latest_rev'))} ({_pct_s(sg.get('yoy_growth'))} YoY, {_pct_s(sg.get('rev_share_pct'))} share)"
+            for sg in seg_dis["segments"][:4]
+        )
+        sec_a.append(
+            emit_e(
+                f"**ASC 280 Segment Disaggregation (`{seg_dis.get('table_kind')}`, FY{seg_dis.get('latest_year')})**: {seg_bits} | Hidden Erosion `{bool(seg_dis.get('hidden_segment_erosion_flag'))}`"
+            )
+        )
     if pxy.get("available"):
         sop_s = f"{pxy['say_on_pay_approval_pct']:.1f}%" if pxy.get("say_on_pay_approval_pct") is not None else "N/A"
         pr_s = f"{pxy['ceo_pay_ratio']}:1" if pxy.get("ceo_pay_ratio") is not None else "N/A"
+        sct = pxy.get("sct_ceo_comp") or {}
+        sct_str = (
+            f" | CEO SCT (`{sct.get('ceo_name')}`, {sct.get('latest_year')}) `{_money_s(sct.get('latest_total_usd'))}` (YoY `{_pct_s(sct.get('yoy_total_change_pct'))}`, Equity `{_pct_s(sct.get('equity_pay_share_pct'))}`, Pay-vs-Perf Div `{bool(sct.get('pay_performance_divergence_flag'))}`)"
+            if sct.get("available")
+            else ""
+        )
         sec_a.append(
             emit_e(
-                f"**DEF 14A Proxy Governance (`{pxy.get('filing_date') or 'N/A'}`)**: Pledging `{bool(pxy.get('share_pledging_flag'))}` | Dual-Class `{bool(pxy.get('dual_class_flag'))}` | Staggered Board `{bool(pxy.get('staggered_board_flag'))}` | Say-on-Pay `{sop_s}` | Pay Ratio `{pr_s}` | Non-GAAP Bonus `{', '.join(pxy.get('nongaap_bonus_metrics') or []) or 'None'}` | Item 404 RPT `{bool(pxy.get('proxy_rpt_flag'))}`"
+                f"**DEF 14A Proxy Governance (`{pxy.get('filing_date') or 'N/A'}`)**: Pledging `{pxy.get('pledging_status', 'N/A')}` | Dual-Class `{bool(pxy.get('dual_class_flag'))}` | Staggered Board `{bool(pxy.get('staggered_board_flag'))}` | Say-on-Pay `{sop_s}` | Pay Ratio `{pr_s}` | Non-GAAP Bonus `{', '.join(pxy.get('nongaap_bonus_metrics') or []) or 'None'}` | Item 404 RPT `{bool(pxy.get('proxy_rpt_flag'))}`{sct_str}"
             )
         )
     if a10k.get("cfo_cao_departures"):

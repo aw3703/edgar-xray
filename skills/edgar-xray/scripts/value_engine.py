@@ -75,6 +75,27 @@ def _fmt_ps(val: float | None) -> str:
     return f"{sign}${abs(val):,.2f}"
 
 
+def _fmt_mult(val: float | None, decimals: int = 2) -> str:
+    """Format valuation or ratio multiples cleanly without 'N/Ax' glitches."""
+    if val is None:
+        return "N/A"
+    return f"{val:.{decimals}f}x"
+
+
+def _fmt_days(val: float | None, decimals: int = 1) -> str:
+    """Format working-capital day metrics cleanly without 'N/Ad' glitches."""
+    if val is None:
+        return "N/A"
+    return f"{val:.{decimals}f}d"
+
+
+def _fmt_ps_sh(val: float | None) -> str:
+    """Format per-share dollar figures with '/sh' suffix cleanly when present."""
+    if val is None:
+        return "N/A"
+    return f"{_fmt_ps(val)}/sh"
+
+
 @dataclass
 class ReformulatedYear:
     fiscal_year: int
@@ -1824,29 +1845,29 @@ def format_markdown_report(res: dict) -> str:
         lines.append("\n## 1. Accounting Value Anchor & Market-Implied Speculation")
         lines.append(f"- **Quadrant**: **{val['quadrant']}**")
         ent_mult_str = (
-            f" | **Enterprise (Unlevered)**: `Ent P/B` = `{_fmt_num(val.get('enterprise_p_b'))}x`, `Ent P/E` = `{_fmt_num(val.get('enterprise_p_e'))}x`"
+            f" | **Enterprise (Unlevered)**: `Ent P/B` = `{_fmt_mult(val.get('enterprise_p_b'))}`, `Ent P/E` = `{_fmt_mult(val.get('enterprise_p_e'))}`"
             if (val.get("enterprise_p_b") is not None or val.get("enterprise_p_e") is not None)
             else ""
         )
         lines.append(
-            f"- **Multiples & Anchors**: `P/B` = `{_fmt_num(val['p_b'])}x` (`B/P` = `{_fmt_pct(val['b_p'])}`) | `P/E` = `{_fmt_num(val['p_e'])}x` (`E/P` = `{_fmt_pct(val['e_p'], 2)}`) on `{val['e1_source']}` (`E_1 = {_fmt_money(val['e1'])}`){ent_mult_str}"
+            f"- **Multiples & Anchors**: `P/B` = `{_fmt_mult(val['p_b'])}` (`B/P` = `{_fmt_pct(val['b_p'])}`) | `P/E` = `{_fmt_mult(val['p_e'])}` (`E/P` = `{_fmt_pct(val['e_p'], 2)}`) on `{val['e1_source']}` (`E_1 = {_fmt_money(val['e1'])}`){ent_mult_str}"
         )
         if val.get("leverage_pe_note"):
             lines.append(f"  - *Leverage Effect on P/E*: {val['leverage_pe_note']}")
         vng_note = " (trailing E_1 <= 0; >100% of market cap rides on future turnaround)" if val["v_no_growth"] <= 0 else ""
         unlev_str = (
-            f" | **Unlevered No-Growth Anchor**: `{_fmt_ps(val['v_no_growth_unlevered_per_share'])}/sh` (`Spec Wt = {_fmt_pct(val['speculation_weight_unlevered_pct'])}`)"
+            f" | **Unlevered No-Growth Anchor**: `{_fmt_ps_sh(val['v_no_growth_unlevered_per_share'])}` (`Spec Wt = {_fmt_pct(val['speculation_weight_unlevered_pct'])}`)"
             if val.get("v_no_growth_unlevered_per_share") is not None
             else ""
         )
         lines.append(
-            f"- **No-Growth Anchor Value (`V_no_growth = E_1 / r_E`, r_E={val['required_return_eq']:.1%})**: `{_fmt_money(val['v_no_growth'])}` (`{_fmt_ps(val['v_no_growth_per_share'])}/sh`){vng_note} -> **Market Speculation Weight = `{_fmt_pct(val['speculation_weight_pct'])}`**{unlev_str}"
+            f"- **No-Growth Anchor Value (`V_no_growth = E_1 / r_E`, r_E={val['required_return_eq']:.1%})**: `{_fmt_money(val['v_no_growth'])}` (`{_fmt_ps_sh(val['v_no_growth_per_share'])}`){vng_note} -> **Market Speculation Weight = `{_fmt_pct(val['speculation_weight_pct'])}`**{unlev_str}"
         )
         aeg = val.get("aeg_analysis") or {}
         if aeg.get("available"):
             trap_str = " **[LOW-HURDLE EARNINGS GROWTH TRAP: AEG < 0]**" if aeg.get("aeg_below_hurdle_trap") else ""
             lines.append(
-                f"- **Abnormal Earnings Growth (`AEG`)**: `Normal P/E = {_fmt_num(aeg.get('normal_pe'), 1)}x` | `Cum-Div Earnings Growth = {_fmt_pct(aeg.get('cum_div_earnings_growth'))}` | `AEG = {_fmt_money(aeg.get('aeg_latest'))}`{trap_str}"
+                f"- **Abnormal Earnings Growth (`AEG`)**: `Normal P/E = {_fmt_mult(aeg.get('normal_pe'), 1)}` | `Cum-Div Earnings Growth = {_fmt_pct(aeg.get('cum_div_earnings_growth'))}` | `AEG = {_fmt_money(aeg.get('aeg_latest'))}`{trap_str}"
             )
         if val.get("below_bond_floor_flag"):
             lines.append(
@@ -1855,17 +1876,17 @@ def format_markdown_report(res: dict) -> str:
         if val.get("core_normalized"):
             cn = val["core_normalized"]
             lines.append(
-                f"- **Core-Normalized Valuation ({cn['reason']})**: `Core Norm. NI = {_fmt_money(cn['core_normalized_ni'])}` -> **`P/E_norm = {_fmt_num(cn['p_e_normalized'])}x`**, `V_no_growth_norm = {_fmt_ps(cn['v_no_growth_per_share_normalized'])}/sh`, `g_implied_norm = {_fmt_pct(cn['g_implied_normalized'], 2)}`"
+                f"- **Core-Normalized Valuation ({cn['reason']})**: `Core Norm. NI = {_fmt_money(cn['core_normalized_ni'])}` -> **`P/E_norm = {_fmt_mult(cn['p_e_normalized'])}`**, `V_no_growth_norm = {_fmt_ps_sh(cn['v_no_growth_per_share_normalized'])}`, `g_implied_norm = {_fmt_pct(cn['g_implied_normalized'], 2)}`"
             )
         bench_parts: list[str] = []
         if val.get("v_gdp") is not None:
             bench_parts.append(
-                f"**{val['gdp_growth_anchor']:.1%} GDP Anchor (`V_gdp`)**: `{_fmt_money(val['v_gdp'])}` (`{_fmt_ps(val['v_gdp_per_share'])}/sh`)"
+                f"**{val['gdp_growth_anchor']:.1%} GDP Anchor (`V_gdp`)**: `{_fmt_money(val['v_gdp'])}` (`{_fmt_ps_sh(val['v_gdp_per_share'])}`)"
             )
         if val.get("v_risky_growth") is not None:
             rf_pct = val.get("risk_free_rate", 0.043) * 100.0
             bench_parts.append(
-                f"**Risky-Growth Cancel Benchmark (`V_risky`, r_f={rf_pct:.2f}%)**: `{_fmt_money(val['v_risky_growth'])}` (`{_fmt_ps(val['v_risky_growth_per_share'])}/sh`)"
+                f"**Risky-Growth Cancel Benchmark (`V_risky`, r_f={rf_pct:.2f}%)**: `{_fmt_money(val['v_risky_growth'])}` (`{_fmt_ps_sh(val['v_risky_growth_per_share'])}`)"
             )
         if bench_parts:
             lines.append(f"- {' | '.join(bench_parts)}")
@@ -1902,7 +1923,7 @@ def format_markdown_report(res: dict) -> str:
 
         if ttm.get("available"):
             lines.append(
-                f"- **Live 10-Q TTM Freshness (`thru {ttm['latest_q_end']}`)**: TTM Rev = `{_fmt_money(ttm['ttm_revenue'])}` (Latest-Q YoY `{_fmt_pct(ttm.get('latest_q_yoy_rev_growth'))}`) | TTM OI = `{_fmt_money(ttm.get('ttm_operating_income'))}` | TTM NI = `{_fmt_money(ttm.get('ttm_net_income'))}` | TTM FCF-after-SBC = `{_fmt_money(ttm.get('ttm_fcf_after_sbc'))}` | Latest-Q DSO = `{_fmt_num(ttm.get('latest_q_dso'), 1)}d`"
+                f"- **Live 10-Q TTM Freshness (`thru {ttm['latest_q_end']}`)**: TTM Rev = `{_fmt_money(ttm['ttm_revenue'])}` (Latest-Q YoY `{_fmt_pct(ttm.get('latest_q_yoy_rev_growth'))}`) | TTM OI = `{_fmt_money(ttm.get('ttm_operating_income'))}` | TTM NI = `{_fmt_money(ttm.get('ttm_net_income'))}` | TTM FCF-after-SBC = `{_fmt_money(ttm.get('ttm_fcf_after_sbc'))}` | Latest-Q DSO = `{_fmt_days(ttm.get('latest_q_dso'), 1)}`"
             )
 
         if val.get("implied_eps_path"):
@@ -1938,7 +1959,7 @@ def format_markdown_report(res: dict) -> str:
     lines.append("| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
     for r in refs:
         lines.append(
-            f"| FY{r['fiscal_year']} | {_fmt_money(r['revenue'])} | {_fmt_money(r['oi'])} | {_fmt_money(r['net_income'])} | {_fmt_money(r['unusual_items_gap'])} | {_fmt_money(r['cse'])} | {_fmt_money(r['nfo'])} | {_fmt_money(r['noa'])} | {_fmt_money(r.get('reoi'))} | {_fmt_pct(r['rnoa'])} | {_fmt_pct(r['roce'])} | {_fmt_pct(r['opm'])} | {_fmt_num(r['ato'])}x | {_fmt_money(r['fcf_cash'])} | {_fmt_money(r['fcf_after_sbc'])} |"
+            f"| FY{r['fiscal_year']} | {_fmt_money(r['revenue'])} | {_fmt_money(r['oi'])} | {_fmt_money(r['net_income'])} | {_fmt_money(r['unusual_items_gap'])} | {_fmt_money(r['cse'])} | {_fmt_money(r['nfo'])} | {_fmt_money(r['noa'])} | {_fmt_money(r.get('reoi'))} | {_fmt_pct(r['rnoa'])} | {_fmt_pct(r['roce'])} | {_fmt_pct(r['opm'])} | {_fmt_mult(r['ato'])} | {_fmt_money(r['fcf_cash'])} | {_fmt_money(r['fcf_after_sbc'])} |"
         )
 
     latest = refs[-1]
@@ -1947,15 +1968,15 @@ def format_markdown_report(res: dict) -> str:
         if latest.get("float_value_created")
         else (f" | NOA Class: `{latest['noa_float_class']}`" if latest.get("noa_float_class") != "POSITIVE_NOA" else "")
     )
-    ollev_str = f" | `OLLEV = {_fmt_num(latest.get('ollev'))}x`" if latest.get("ollev") is not None else ""
+    ollev_str = f" | `OLLEV = {_fmt_mult(latest.get('ollev'))}`" if latest.get("ollev") is not None else ""
     fcf_reg_str = f" | FCF Regime: `{latest['fcf_regime']}`" if latest.get("fcf_regime") else ""
     lines.append(
         f"- **Identity Audit (Latest FY{latest['fiscal_year']})**: Balance Sheet `NOA - (CSE + NFO) = ${latest['identity_bs_error']:.2f}`; Income Statement `OI - NFE - NI = ${latest['identity_is_error']:.2f}`; SBC = `{_fmt_money(latest['sbc'])}` (`{_fmt_pct(latest['sbc_pct_rev'])}` of Rev, `{_fmt_pct(latest['sbc_pct_ocf'])}` of OCF){ollev_str}{float_str}{fcf_reg_str}."
     )
     ic = res.get("intangible_capital") or {}
     if ic.get("available"):
-        ps_part = f" (`{_fmt_ps(ic['b_int_per_share'])}/sh`)" if ic.get("b_int_per_share") is not None else ""
-        pb_part = f" | `P/B_int = {_fmt_num(ic.get('p_b_int'))}x`" if ic.get("p_b_int") is not None else ""
+        ps_part = f" (`{_fmt_ps_sh(ic['b_int_per_share'])}`)" if ic.get("b_int_per_share") is not None else ""
+        pb_part = f" | `P/B_int = {_fmt_mult(ic.get('p_b_int'))}`" if ic.get("p_b_int") is not None else ""
         dist_tag = " **[GAAP BOOK DISTORTION]**" if ic.get("gaap_book_distortion_flag") else ""
         lines.append(
             f"- **Off-Balance Intangible Capital (`K_know + K_org`)**: Total `{_fmt_money(ic['total_intangible_capital'])}` (`Knowledge = {_fmt_money(ic['knowledge_capital'])}`, `Org = {_fmt_money(ic['organization_capital'])}`) | **`B_int = {_fmt_money(ic.get('b_int'))}`**{ps_part}{pb_part} | `Intang% = {_fmt_pct(ic.get('intangible_share_of_adj_book'))}` | `RNOA_int = {_fmt_pct(ic.get('rnoa_int'))}`{dist_tag}"
@@ -1988,12 +2009,12 @@ def format_markdown_report(res: dict) -> str:
             f"- **Accruals Quality**: Sloan Accruals = `{_fmt_pct(for_sec['sloan_accruals_ratio'])}` | Operating Accruals = `{_fmt_pct(for_sec['operating_accruals_ratio'])}`"
         )
         lease_str = (
-            f" | Lease-Adj Debt/EBITDA = `{_fmt_num(lev['lease_adjusted_debt_ebitda'])}x`"
+            f" | Lease-Adj Debt/EBITDA = `{_fmt_mult(lev['lease_adjusted_debt_ebitda'])}`"
             if lev.get("lease_adjusted_debt_ebitda") is not None
             else ""
         )
         lines.append(
-            f"- **Working Capital & Leverage**: DSO = `{_fmt_num(wc['dso_latest'], 1)}d` (`Δ {_fmt_num(wc['dso_delta'], 1)}d`) | DSI = `{_fmt_num(wc['dsi_latest'], 1)}d` (`Δ {_fmt_num(wc['dsi_delta'], 1)}d`) | DefRev YoY = `{_fmt_pct(wc['deferred_revenue_yoy'])}` | Debt/EBITDA = `{_fmt_num(lev['debt_ebitda'])}x`{lease_str}"
+            f"- **Working Capital & Leverage**: DSO = `{_fmt_days(wc['dso_latest'], 1)}` (`Δ {_fmt_days(wc['dso_delta'], 1)}`) | DSI = `{_fmt_days(wc['dsi_latest'], 1)}` (`Δ {_fmt_days(wc['dsi_delta'], 1)}`) | DefRev YoY = `{_fmt_pct(wc['deferred_revenue_yoy'])}` | Debt/EBITDA = `{_fmt_mult(lev['debt_ebitda'])}`{lease_str}"
         )
         hbs = for_sec.get("hard_balance_sheet", {})
         if hbs:
@@ -2039,7 +2060,7 @@ def format_markdown_report(res: dict) -> str:
         dp = quant.get("dupont_5_factor") or {}
         if dp.get("available"):
             lines.append(
-                f"- **5-Factor DuPont**: Tax Burden `{_fmt_num(dp['tax_burden'])}x` x Int Burden `{_fmt_num(dp['interest_burden'])}x` x EBIT Margin `{_fmt_pct(dp['ebit_margin'])}` x Asset Turn `{_fmt_num(dp['asset_turnover'])}x` x Leverage `{_fmt_num(dp['financial_leverage'])}x` = **ROE `{_fmt_pct(dp['roe_product'])}`**"
+                f"- **5-Factor DuPont**: Tax Burden `{_fmt_mult(dp['tax_burden'])}` x Int Burden `{_fmt_mult(dp['interest_burden'])}` x EBIT Margin `{_fmt_pct(dp['ebit_margin'])}` x Asset Turn `{_fmt_mult(dp['asset_turnover'])}` x Leverage `{_fmt_mult(dp['financial_leverage'])}` = **ROE `{_fmt_pct(dp['roe_product'])}`**"
             )
         ccc = quant.get("cash_conversion_cycle") or {}
         liq_r = quant.get("liquidity_ratios") or {}
@@ -2048,11 +2069,11 @@ def format_markdown_report(res: dict) -> str:
         cre = quant.get("credit_and_refinancing") or {}
         sy = quant.get("shareholder_yield_and_justified") or {}
         lines.append(
-            f"- **Cash Conversion & Liquidity**: `Current = {_fmt_num(liq_r.get('current_ratio'))}x`, `Quick = {_fmt_num(liq_r.get('quick_ratio'))}x`, `Cash = {_fmt_num(liq_r.get('cash_ratio'))}x` | `DPO = {_fmt_num(ccc.get('dpo_days'), 1)}d` (`Δ {_fmt_num(ccc.get('dpo_delta_days'), 1)}d`) | `CCC = {_fmt_num(ccc.get('ccc_days'), 1)}d` | `EBIT/Int = {_fmt_num(ccc.get('interest_coverage'))}x` | `OCF/NI = {_fmt_num(ccc.get('ocf_to_ni'))}x`"
+            f"- **Cash Conversion & Liquidity**: `Current = {_fmt_mult(liq_r.get('current_ratio'))}`, `Quick = {_fmt_mult(liq_r.get('quick_ratio'))}`, `Cash = {_fmt_mult(liq_r.get('cash_ratio'))}` | `DPO = {_fmt_days(ccc.get('dpo_days'), 1)}` (`Δ {_fmt_days(ccc.get('dpo_delta_days'), 1)}`) | `CCC = {_fmt_days(ccc.get('ccc_days'), 1)}` | `EBIT/Int = {_fmt_mult(ccc.get('interest_coverage'))}` | `OCF/NI = {_fmt_mult(ccc.get('ocf_to_ni'))}`"
         )
         if pio.get("available"):
             lines.append(
-                f"- **Piotroski F-Score & Operating Leverage**: **`F-Score = {pio['score']} / 9`** (**{pio['tier']}**) | `DOL = {_fmt_num(lev_o.get('dol'))}x`, `DFL = {_fmt_num(lev_o.get('dfl'))}x`, `DTL = {_fmt_num(lev_o.get('dtl'))}x`"
+                f"- **Piotroski F-Score & Operating Leverage**: **`F-Score = {pio['score']} / 9`** (**{pio['tier']}**) | `DOL = {_fmt_mult(lev_o.get('dol'))}`, `DFL = {_fmt_mult(lev_o.get('dfl'))}`, `DTL = {_fmt_mult(lev_o.get('dtl'))}`"
             )
         if cre.get("capex_to_da") is not None or cre.get("implied_pretax_debt_rate") is not None:
             refi_str = (
@@ -2061,11 +2082,11 @@ def format_markdown_report(res: dict) -> str:
                 else ""
             )
             lines.append(
-                f"- **Credit & Reinvestment Cadence**: `CapEx/D&A = {_fmt_num(cre.get('capex_to_da'))}x` | `OCF/Debt = {_fmt_num(cre.get('ocf_to_debt'))}x`{refi_str}"
+                f"- **Credit & Reinvestment Cadence**: `CapEx/D&A = {_fmt_mult(cre.get('capex_to_da'))}` | `OCF/Debt = {_fmt_mult(cre.get('ocf_to_debt'))}`{refi_str}"
             )
         if sy.get("available"):
             lines.append(
-                f"- **Shareholder Yield & Justified P/B**: `Gross Payout Yield = {_fmt_pct(sy.get('gross_payout_yield'))}` | **`Net Shareholder Yield = {_fmt_pct(sy.get('net_shareholder_yield'))}`** (after equity/option issuance) | `Justified P/B (GDP) = {_fmt_num(sy.get('justified_pb_gdp'))}x`"
+                f"- **Shareholder Yield & Justified P/B**: `Gross Payout Yield = {_fmt_pct(sy.get('gross_payout_yield'))}` | **`Net Shareholder Yield = {_fmt_pct(sy.get('net_shareholder_yield'))}`** (after equity/option issuance) | `Justified P/B (GDP) = {_fmt_mult(sy.get('justified_pb_gdp'))}`"
             )
         da = quant.get("dual_accruals") or {}
         sg = quant.get("sustainable_growth") or {}

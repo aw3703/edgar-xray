@@ -56,12 +56,16 @@ from interrogation import (  # noqa: E402
 from proxy_audit import analyze_proxy_statement  # noqa: E402
 from real_options import compute_real_options_analysis  # noqa: E402
 from sector_models import compute_sector_diagnostics  # noqa: E402
+from table_parser import extract_segment_table  # noqa: E402
 from value_engine import (  # noqa: E402
     _clamp,
+    _fmt_days,
     _fmt_money,
+    _fmt_mult,
     _fmt_num,
     _fmt_pct,
     _fmt_ps,
+    _fmt_ps_sh,
     _safe_div,
     analyze_ticker,
     compute_quant_diagnostics,
@@ -1112,6 +1116,7 @@ def fetch_and_audit_10k_and_events(
             annual_audit["filing_date"] = la["filing_date"]
             annual_audit["accession"] = la["accession"]
             annual_audit["_latest_clean_text"] = clean_txt
+            annual_audit["_latest_raw_html"] = raw_html
         except Exception as exc:
             annual_audit = {"available": False, "reason": f"10-K fetch/parse failed: {exc}"}
 
@@ -1588,7 +1593,7 @@ def compute_short_risk_playbook(
     risk_pts = risk_map.get(mob_regime, 3)
 
     short_pitch_evaluator = {
-        "narrative_behavioral": {"score": narr_pts, "note": f"SpecWeight={_fmt_pct(spec_w)}, g_implied={_fmt_pct(g_imp, 2)}, 52wRatio={_fmt_num(ratio_52w)}x"},
+        "narrative_behavioral": {"score": narr_pts, "note": f"SpecWeight={_fmt_pct(spec_w)}, g_implied={_fmt_pct(g_imp, 2)}, 52wRatio={_fmt_mult(ratio_52w)}"},
         "accounting": {"score": acc_pts, "note": f"ModernFlags={mod_flag_cnt}, Q_neg={q_neg}, Confirmed10K={len(aa.get('phrase_hits', []))}, CFO_Exits={len(cfo_exits)}"},
         "diligence_readiness": {"score": dil_pts, "note": f"Public verification hooks count={dil_hooks}/5"},
         "variant_edge": {"score": edge_pts, "note": f"BaseLatticeDownside={base_downside}, S-Score={s_num if s_num is not None else 'N/A'}, PeerOutliers={len(peer_res.get('outliers', []))}"},
@@ -2285,7 +2290,15 @@ def run_xray_analysis(
         as_of_date=as_of_date,
     )
     cached_latest_clean_10k = (audit_10k_res.get("annual_filing_audit") or {}).pop("_latest_clean_text", None)
+    cached_latest_raw_10k = (audit_10k_res.get("annual_filing_audit") or {}).pop("_latest_raw_html", None)
     cached_latest_acc = (audit_10k_res.get("annual_filing_audit") or {}).get("accession")
+    if cached_latest_raw_10k and not skip_10k:
+        segment_res = extract_segment_table(
+            cached_latest_raw_10k,
+            consolidated_revenue=annual[-1].get("revenue"),
+        )
+    else:
+        segment_res = {"available": False, "reason": "Skipped (--skip-10k) or no 10-K/20-F HTML."}
 
     if skip_form4:
         form4_res = {"filings_scanned": 0, "skipped": True}
@@ -2486,7 +2499,37 @@ def run_xray_analysis(
                     use_cache=use_cache,
                     cache_dir=cache_dir,
                 )
-                proxy_res = analyze_proxy_statement(raw_proxy, proxies[0])
+                proxy_res = analyze_proxy_statement(raw_proxy, proxies[0], annual_records=annual)
+                # Special-meeting proxies omit SCT & Say-on-Pay; enrich from prior annual DEF 14A if available
+                if (
+                    len(proxies) >= 2
+                    and proxies[1].get("primary_document")
+                    and not (proxy_res.get("sct_ceo_comp") or {}).get("available")
+                ):
+                    try:
+                        raw_proxy_ann = fetch_filing_text(
+                            metadata["cik_int"],
+                            proxies[1]["accession"],
+                            proxies[1]["primary_document"],
+                            use_cache=use_cache,
+                            cache_dir=cache_dir,
+                        )
+                        proxy_ann = analyze_proxy_statement(raw_proxy_ann, proxies[1], annual_records=annual)
+                        if (proxy_ann.get("sct_ceo_comp") or {}).get("available"):
+                            if proxy_res.get("available"):
+                                proxy_res["sct_ceo_comp"] = proxy_ann["sct_ceo_comp"]
+                                if proxy_res.get("say_on_pay_approval_pct") is None and proxy_ann.get("say_on_pay_approval_pct") is not None:
+                                    proxy_res["say_on_pay_approval_pct"] = proxy_ann["say_on_pay_approval_pct"]
+                                    proxy_res["say_on_pay_dissent_flag"] = proxy_ann["say_on_pay_dissent_flag"]
+                                if proxy_res.get("ceo_pay_ratio") is None and proxy_ann.get("ceo_pay_ratio") is not None:
+                                    proxy_res["ceo_pay_ratio"] = proxy_ann["ceo_pay_ratio"]
+                                for gf in proxy_ann.get("governance_risk_flags") or []:
+                                    if gf not in (proxy_res.get("governance_risk_flags") or []):
+                                        proxy_res.setdefault("governance_risk_flags", []).append(gf)
+                            else:
+                                proxy_res = proxy_ann
+                    except Exception:
+                        pass
             except Exception as exc:
                 proxy_res = {"available": False, "reason": f"DEF 14A proxy audit failed: {exc}"}
         else:
@@ -2519,6 +2562,7 @@ def run_xray_analysis(
             "benford_analysis": benford_res,
             "modern_earnings_management": modern_res,
             "filing_10k_audit": audit_10k_res,
+            "segment_disaggregation": segment_res,
             "audit_report_signals": audit_report_sig,
             "exhibit_21_diff": ex21_diff_res,
             "disclosure_quality": disclosure_q_res,
@@ -2758,7 +2802,7 @@ def format_watchlist_markdown(wl: dict) -> str:
             continue
         pf_str = f"{r['piotroski_f']}/9" if r.get("piotroski_f") is not None else "N/A"
         lines.append(
-            f"| {idx} | **{r['ticker']}** | {_fmt_num(r['ent_p_e'])}x | {_fmt_pct(r['g_implied'])} | {_fmt_pct(r['spec_pct'])} | {pf_str} | "
+            f"| {idx} | **{r['ticker']}** | {_fmt_mult(r['ent_p_e'])} | {_fmt_pct(r['g_implied'])} | {_fmt_pct(r['spec_pct'])} | {pf_str} | "
             f"{_fmt_pct(r['q_score'], 2)} | {_fmt_num(r['s_score'])} | {_fmt_num(r['m_score'])} | {_fmt_num(r['f_score'])} | "
             f"{r['modern_flags']} | {r['silent_restatements']} | {r['gov_144_alerts']} | {_fmt_pct(r['six_month_vol'])} | "
             f"{_fmt_money(r['adtv_20d_usd'])} | {_fmt_num(r.get('est_10m_impact_bps'), 1)} | {_fmt_num(r.get('implementable_score'), 2)} | {_fmt_pct(r['max_short_nav'])} | {_fmt_pct(r['risk_parity_wt'])} | `{r['mob_regime']}` |"
@@ -2832,34 +2876,34 @@ def format_xray_markdown(payload: dict) -> str:
             f"- **Market & Liquidity**: `{_fmt_ps(val['price'])}` ({_fmt_pct(q.get('pct_from_52w_high'))} from 52w high `${q.get('fifty_two_week_high') or 0:,.2f}`) | MktCap `{_fmt_money(val['market_cap'])}` | 20d ADTV `{adtv_str}` | **Quadrant**: {val['quadrant']}"
         )
         ent_str = (
-            f" | `Ent P/B {_fmt_num(val.get('enterprise_p_b'))}x`, `Ent P/E {_fmt_num(val.get('enterprise_p_e'))}x`"
+            f" | `Ent P/B {_fmt_mult(val.get('enterprise_p_b'))}`, `Ent P/E {_fmt_mult(val.get('enterprise_p_e'))}`"
             if (val.get("enterprise_p_b") is not None or val.get("enterprise_p_e") is not None)
             else ""
         )
         lines.append(
-            f"- **Valuation Multiples**: `P/B {_fmt_num(val['p_b'])}x` | `P/E {_fmt_num(val['p_e'])}x` (`E/P {_fmt_pct(val['e_p'], 2)}`){ent_str}"
+            f"- **Valuation Multiples**: `P/B {_fmt_mult(val['p_b'])}` | `P/E {_fmt_mult(val['p_e'])}` (`E/P {_fmt_pct(val['e_p'], 2)}`){ent_str}"
         )
         if val.get("leverage_pe_note"):
             lines.append(f"  - *Leverage Effect on P/E*: {val['leverage_pe_note']}")
         vng_note = " (trailing E_1 <= 0; >100% of market cap rides on turnaround)" if val["v_no_growth"] <= 0 else ""
         vrisky_str = (
-            f" | **`V_risky` (`r_f={val['risk_free_rate']:.2%}`)**: `{_fmt_ps(val['v_risky_growth_per_share'])}/sh`"
+            f" | **`V_risky` (`r_f={val['risk_free_rate']:.2%}`)**: `{_fmt_ps_sh(val['v_risky_growth_per_share'])}`"
             if val.get("v_risky_growth_per_share") is not None
             else ""
         )
         unlev_str = (
-            f" | **Unlevered Anchor**: `{_fmt_ps(val['v_no_growth_unlevered_per_share'])}/sh`"
+            f" | **Unlevered Anchor**: `{_fmt_ps_sh(val['v_no_growth_unlevered_per_share'])}`"
             if val.get("v_no_growth_unlevered_per_share") is not None
             else ""
         )
         lines.append(
-            f"- **No-Growth Anchor**: `{_fmt_ps(val['v_no_growth_per_share'])}/sh` (`Spec Wt = {_fmt_pct(val['speculation_weight_pct'])}`){vng_note}{unlev_str}{vrisky_str} | **Implied `g`**: `{_fmt_pct(val.get('g_implied'), 2)}` | **No-Growth Return `r_E(0%)`**: `{_fmt_pct(val['no_growth_return_r0'], 2)}`"
+            f"- **No-Growth Anchor**: `{_fmt_ps_sh(val['v_no_growth_per_share'])}` (`Spec Wt = {_fmt_pct(val['speculation_weight_pct'])}`){vng_note}{unlev_str}{vrisky_str} | **Implied `g`**: `{_fmt_pct(val.get('g_implied'), 2)}` | **No-Growth Return `r_E(0%)`**: `{_fmt_pct(val['no_growth_return_r0'], 2)}`"
         )
         aeg = val.get("aeg_analysis") or {}
         if aeg.get("available"):
             trap_str = " **[LOW-HURDLE EARNINGS GROWTH TRAP: AEG < 0]**" if aeg.get("aeg_below_hurdle_trap") else ""
             lines.append(
-                f"- **Abnormal Earnings Growth (`AEG`)**: `Normal P/E = {_fmt_num(aeg.get('normal_pe'), 1)}x` | `Cum-Div Earnings Growth = {_fmt_pct(aeg.get('cum_div_earnings_growth'))}` | `AEG = {_fmt_money(aeg.get('aeg_latest'))}`{trap_str}"
+                f"- **Abnormal Earnings Growth (`AEG`)**: `Normal P/E = {_fmt_mult(aeg.get('normal_pe'), 1)}` | `Cum-Div Earnings Growth = {_fmt_pct(aeg.get('cum_div_earnings_growth'))}` | `AEG = {_fmt_money(aeg.get('aeg_latest'))}`{trap_str}"
             )
         if val.get("below_bond_floor_flag"):
             lines.append(
@@ -2874,13 +2918,13 @@ def format_xray_markdown(payload: dict) -> str:
         if val.get("core_normalized"):
             cn = val["core_normalized"]
             lines.append(
-                f"- **Core-Normalized Anchor ({cn['reason']})**: `Core Norm. NI = {_fmt_money(cn['core_normalized_ni'])}` -> **`P/E_norm = {_fmt_num(cn['p_e_normalized'])}x`**, `V_no_growth_norm = {_fmt_ps(cn['v_no_growth_per_share_normalized'])}/sh`, `g_implied_norm = {_fmt_pct(cn['g_implied_normalized'], 2)}`"
+                f"- **Core-Normalized Anchor ({cn['reason']})**: `Core Norm. NI = {_fmt_money(cn['core_normalized_ni'])}` -> **`P/E_norm = {_fmt_mult(cn['p_e_normalized'])}`**, `V_no_growth_norm = {_fmt_ps_sh(cn['v_no_growth_per_share_normalized'])}`, `g_implied_norm = {_fmt_pct(cn['g_implied_normalized'], 2)}`"
             )
     elif core.get("quote_error"):
         lines.append(f"> **QUOTE NOTICE**: {core['quote_error']}")
     if ttm.get("available"):
         lines.append(
-            f"- **Live 10-Q TTM Freshness (`thru {ttm['latest_q_end']}`)**: TTM Rev = `{_fmt_money(ttm['ttm_revenue'])}` (Latest-Q YoY `{_fmt_pct(ttm.get('latest_q_yoy_rev_growth'))}`) | TTM OI = `{_fmt_money(ttm['ttm_operating_income'])}` | TTM NI = `{_fmt_money(ttm['ttm_net_income'])}` | TTM FCF-after-SBC = `{_fmt_money(ttm['ttm_fcf_after_sbc'])}` | Latest-Q DSO = `{_fmt_num(ttm.get('latest_q_dso'), 1)}d`"
+            f"- **Live 10-Q TTM Freshness (`thru {ttm['latest_q_end']}`)**: TTM Rev = `{_fmt_money(ttm['ttm_revenue'])}` (Latest-Q YoY `{_fmt_pct(ttm.get('latest_q_yoy_rev_growth'))}`) | TTM OI = `{_fmt_money(ttm['ttm_operating_income'])}` | TTM NI = `{_fmt_money(ttm['ttm_net_income'])}` | TTM FCF-after-SBC = `{_fmt_money(ttm['ttm_fcf_after_sbc'])}` | Latest-Q DSO = `{_fmt_days(ttm.get('latest_q_dso'), 1)}`"
         )
 
     # 1. Historical Reformulated Table (compact last 5Y with ReOI)
@@ -2889,7 +2933,7 @@ def format_xray_markdown(payload: dict) -> str:
     lines.append("| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |")
     for r in core["reformulated"][-5:]:
         lines.append(
-            f"| FY{r['fiscal_year']} | {_fmt_money(r['revenue'])} | {_fmt_money(r['oi'])} | {_fmt_money(r['net_income'])} | {_fmt_money(r['unusual_items_gap'])} | {_fmt_money(r['cse'])} | {_fmt_money(r['nfo'])} | {_fmt_money(r['noa'])} | {_fmt_money(r.get('reoi'))} | {_fmt_pct(r['rnoa'])} | {_fmt_pct(r['opm'])} | {_fmt_num(r['ato'])}x | {_fmt_money(r['fcf_cash'])} | {_fmt_money(r['fcf_after_sbc'])} |"
+            f"| FY{r['fiscal_year']} | {_fmt_money(r['revenue'])} | {_fmt_money(r['oi'])} | {_fmt_money(r['net_income'])} | {_fmt_money(r['unusual_items_gap'])} | {_fmt_money(r['cse'])} | {_fmt_money(r['nfo'])} | {_fmt_money(r['noa'])} | {_fmt_money(r.get('reoi'))} | {_fmt_pct(r['rnoa'])} | {_fmt_pct(r['opm'])} | {_fmt_mult(r['ato'])} | {_fmt_money(r['fcf_cash'])} | {_fmt_money(r['fcf_after_sbc'])} |"
         )
     latest_ref_x = core["reformulated"][-1]
     extra_id_parts: list[str] = [
@@ -2897,7 +2941,7 @@ def format_xray_markdown(payload: dict) -> str:
         f"IS `OI-NFE-NI = ${latest_ref_x['identity_is_error']:.2f}`",
     ]
     if latest_ref_x.get("ollev") is not None:
-        extra_id_parts.append(f"`OLLEV = {_fmt_num(latest_ref_x['ollev'])}x`")
+        extra_id_parts.append(f"`OLLEV = {_fmt_mult(latest_ref_x['ollev'])}`")
     if latest_ref_x.get("float_value_created"):
         extra_id_parts.append(f"Neg-NOA Float Value = `{_fmt_money(latest_ref_x['float_value_created'])}` (`{latest_ref_x['noa_float_class']}`)")
     if latest_ref_x.get("fcf_regime"):
@@ -2905,8 +2949,8 @@ def format_xray_markdown(payload: dict) -> str:
     lines.append(f"- **Identity & Cash Classification Audit**: {' | '.join(extra_id_parts)}")
     ic = core.get("intangible_capital") or {}
     if ic.get("available"):
-        ps_part = f" (`{_fmt_ps(ic['b_int_per_share'])}/sh`)" if ic.get("b_int_per_share") is not None else ""
-        pb_part = f" | `P/B_int = {_fmt_num(ic.get('p_b_int'))}x`" if ic.get("p_b_int") is not None else ""
+        ps_part = f" (`{_fmt_ps_sh(ic['b_int_per_share'])}`)" if ic.get("b_int_per_share") is not None else ""
+        pb_part = f" | `P/B_int = {_fmt_mult(ic.get('p_b_int'))}`" if ic.get("p_b_int") is not None else ""
         dist_tag = " **[GAAP BOOK DISTORTION]**" if ic.get("gaap_book_distortion_flag") else ""
         lines.append(
             f"- **Off-Balance Intangible Capital (`K_know + K_org`)**: Total `{_fmt_money(ic['total_intangible_capital'])}` (`Knowledge = {_fmt_money(ic['knowledge_capital'])}`, `Org = {_fmt_money(ic['organization_capital'])}`) | **`B_int = {_fmt_money(ic.get('b_int'))}`**{ps_part}{pb_part} | `Intang% = {_fmt_pct(ic.get('intangible_share_of_adj_book'))}` | `RNOA_int = {_fmt_pct(ic.get('rnoa_int'))}`{dist_tag}"
@@ -2918,7 +2962,7 @@ def format_xray_markdown(payload: dict) -> str:
         dp = quant.get("dupont_5_factor") or {}
         if dp.get("available"):
             lines.append(
-                f"- **5-Factor DuPont**: Tax Burden `{_fmt_num(dp['tax_burden'])}x` x Int Burden `{_fmt_num(dp['interest_burden'])}x` x EBIT Margin `{_fmt_pct(dp['ebit_margin'])}` x Asset Turn `{_fmt_num(dp['asset_turnover'])}x` x Leverage `{_fmt_num(dp['financial_leverage'])}x` = **ROE `{_fmt_pct(dp['roe_product'])}`**"
+                f"- **5-Factor DuPont**: Tax Burden `{_fmt_mult(dp['tax_burden'])}` x Int Burden `{_fmt_mult(dp['interest_burden'])}` x EBIT Margin `{_fmt_pct(dp['ebit_margin'])}` x Asset Turn `{_fmt_mult(dp['asset_turnover'])}` x Leverage `{_fmt_mult(dp['financial_leverage'])}` = **ROE `{_fmt_pct(dp['roe_product'])}`**"
             )
         ccc = quant.get("cash_conversion_cycle") or {}
         liq_r = quant.get("liquidity_ratios") or {}
@@ -2927,11 +2971,11 @@ def format_xray_markdown(payload: dict) -> str:
         cre = quant.get("credit_and_refinancing") or {}
         sy = quant.get("shareholder_yield_and_justified") or {}
         lines.append(
-            f"- **Cash Conversion & Liquidity**: `Current = {_fmt_num(liq_r.get('current_ratio'))}x`, `Quick = {_fmt_num(liq_r.get('quick_ratio'))}x`, `Cash = {_fmt_num(liq_r.get('cash_ratio'))}x` | `DPO = {_fmt_num(ccc.get('dpo_days'), 1)}d` (`Δ {_fmt_num(ccc.get('dpo_delta_days'), 1)}d`) | `CCC = {_fmt_num(ccc.get('ccc_days'), 1)}d` | `EBIT/Int = {_fmt_num(ccc.get('interest_coverage'))}x` | `OCF/NI = {_fmt_num(ccc.get('ocf_to_ni'))}x`"
+            f"- **Cash Conversion & Liquidity**: `Current = {_fmt_mult(liq_r.get('current_ratio'))}`, `Quick = {_fmt_mult(liq_r.get('quick_ratio'))}`, `Cash = {_fmt_mult(liq_r.get('cash_ratio'))}` | `DPO = {_fmt_days(ccc.get('dpo_days'), 1)}` (`Δ {_fmt_days(ccc.get('dpo_delta_days'), 1)}`) | `CCC = {_fmt_days(ccc.get('ccc_days'), 1)}` | `EBIT/Int = {_fmt_mult(ccc.get('interest_coverage'))}` | `OCF/NI = {_fmt_mult(ccc.get('ocf_to_ni'))}`"
         )
         if pio.get("available"):
             lines.append(
-                f"- **Piotroski F-Score & Operating Leverage**: **`F-Score = {pio['score']} / 9`** (**{pio['tier']}**) | `DOL = {_fmt_num(lev_o.get('dol'))}x`, `DFL = {_fmt_num(lev_o.get('dfl'))}x`, `DTL = {_fmt_num(lev_o.get('dtl'))}x`"
+                f"- **Piotroski F-Score & Operating Leverage**: **`F-Score = {pio['score']} / 9`** (**{pio['tier']}**) | `DOL = {_fmt_mult(lev_o.get('dol'))}`, `DFL = {_fmt_mult(lev_o.get('dfl'))}`, `DTL = {_fmt_mult(lev_o.get('dtl'))}`"
             )
         if cre.get("capex_to_da") is not None or cre.get("implied_pretax_debt_rate") is not None:
             refi_str = (
@@ -2940,11 +2984,11 @@ def format_xray_markdown(payload: dict) -> str:
                 else ""
             )
             lines.append(
-                f"- **Credit & Reinvestment Cadence**: `CapEx/D&A = {_fmt_num(cre.get('capex_to_da'))}x` | `OCF/Debt = {_fmt_num(cre.get('ocf_to_debt'))}x`{refi_str}"
+                f"- **Credit & Reinvestment Cadence**: `CapEx/D&A = {_fmt_mult(cre.get('capex_to_da'))}` | `OCF/Debt = {_fmt_mult(cre.get('ocf_to_debt'))}`{refi_str}"
             )
         if sy.get("available"):
             lines.append(
-                f"- **Shareholder Yield & Justified P/B**: `Gross Payout Yield = {_fmt_pct(sy.get('gross_payout_yield'))}` | **`Net Shareholder Yield = {_fmt_pct(sy.get('net_shareholder_yield'))}`** (after equity/option issuance) | `Justified P/B (GDP) = {_fmt_num(sy.get('justified_pb_gdp'))}x`"
+                f"- **Shareholder Yield & Justified P/B**: `Gross Payout Yield = {_fmt_pct(sy.get('gross_payout_yield'))}` | **`Net Shareholder Yield = {_fmt_pct(sy.get('net_shareholder_yield'))}`** (after equity/option issuance) | `Justified P/B (GDP) = {_fmt_mult(sy.get('justified_pb_gdp'))}`"
             )
         da = quant.get("dual_accruals") or {}
         sg = quant.get("sustainable_growth") or {}
@@ -2992,6 +3036,20 @@ def format_xray_markdown(payload: dict) -> str:
         for qfl in qtraj.get("inflection_flags", []):
             lines.append(f"- **Quarterly Inflection Alert**: {qfl}")
 
+    seg_dis = pro.get("segment_disaggregation") or {}
+    if seg_dis.get("available") and seg_dis.get("segments"):
+        lines.append(
+            f"\n### ASC 280 Business Segment / Product Disaggregation (`{seg_dis.get('table_kind')}`, FY{seg_dis.get('latest_year')} vs FY{seg_dis.get('prior_year')})"
+        )
+        lines.append("| Segment / Category | Latest Rev | Prior Rev | YoY Growth | Mix Share |")
+        lines.append("| :--- | ---: | ---: | ---: | ---: |")
+        for sr in seg_dis["segments"][:6]:
+            lines.append(
+                f"| {sr['name']} | {_fmt_money(sr.get('latest_rev'))} | {_fmt_money(sr.get('prior_rev'))} | {_fmt_pct(sr.get('yoy_growth'))} | {_fmt_pct(sr.get('rev_share_pct'))} |"
+            )
+        for sfl in seg_dis.get("segment_flags", []):
+            lines.append(f"- **Segment Alert**: {sfl}")
+
     sec_sp = pro.get("sector_specialization") or {}
     if sec_sp.get("available"):
         lines.append(f"\n### Vertical Sector Lens: `{sec_sp['sector_code']}` ({sec_sp['sector_label']})")
@@ -3003,20 +3061,20 @@ def format_xray_markdown(payload: dict) -> str:
                 f"- **Metrics (`{sm.get('basis')}`)**: Rev Growth `{_fmt_pct(sm.get('rev_growth'))}` | FCF Margin `{_fmt_pct(sm.get('fcf_margin'))}` | Post-SBC FCF Margin `{_fmt_pct(sm.get('fcf_after_sbc_margin'))}` | **Headline Rule-of-40 `{_fmt_num(sm.get('rule_of_40_fcf'), 1)}` vs True Post-SBC Rule-of-40 `{_fmt_num(sm.get('true_rule_of_40_post_sbc'), 1)}`**"
             )
             lines.append(
-                f"- **Software Valuation & Backlog**: `SBC/Rev = {_fmt_pct(sm.get('sbc_pct_rev'))}` | `P/FCF = {_fmt_num(sm.get('p_fcf'), 1)}x` | **`P/(FCF-SBC) = {_fmt_num(sm.get('p_fcf_after_sbc'), 1)}x`** | `Magic Number = {_fmt_num(sm.get('magic_number'), 2)}x` | `GAAP-FCF Gap = {_fmt_money(sm.get('gaap_vs_fcf_gap'))}` | `DefRev Growth = {_fmt_pct(sm.get('def_rev_growth'))}`"
+                f"- **Software Valuation & Backlog**: `SBC/Rev = {_fmt_pct(sm.get('sbc_pct_rev'))}` | `P/FCF = {_fmt_mult(sm.get('p_fcf'), 1)}` | **`P/(FCF-SBC) = {_fmt_mult(sm.get('p_fcf_after_sbc'), 1)}`** | `Magic Number = {_fmt_mult(sm.get('magic_number'), 2)}` | `GAAP-FCF Gap = {_fmt_money(sm.get('gaap_vs_fcf_gap'))}` | `DefRev Growth = {_fmt_pct(sm.get('def_rev_growth'))}`"
             )
         elif sc == "SEMI_AI_HARDWARE":
             bps_str = f"{sm['gross_margin_vs_median_bps']:+.0f} bps" if sm.get("gross_margin_vs_median_bps") is not None else "N/A"
             lines.append(
-                f"- **Cycle & Supply Chain**: Gross Margin `{_fmt_pct(sm.get('gross_margin_latest'))}` (5Y Median `{_fmt_pct(sm.get('gross_margin_5y_median'))}`, `{bps_str}`) | Inv/Rev `{_fmt_pct(sm.get('inv_pct_rev'))}` (`DSI = {_fmt_num(sm.get('dsi_latest'), 1)}d`) | FG-vs-Raw Skew `{_fmt_pct(sm.get('fg_minus_raw_skew'))}` | Purchase Oblig/Rev `{_fmt_pct(sm.get('purchase_obligations_pct_rev'))}` | Non-Mkt Eq/Assets `{_fmt_pct(sm.get('nonmarketable_equity_pct_assets'))}`"
+                f"- **Cycle & Supply Chain**: Gross Margin `{_fmt_pct(sm.get('gross_margin_latest'))}` (5Y Median `{_fmt_pct(sm.get('gross_margin_5y_median'))}`, `{bps_str}`) | Inv/Rev `{_fmt_pct(sm.get('inv_pct_rev'))}` (`DSI = {_fmt_days(sm.get('dsi_latest'), 1)}`) | FG-vs-Raw Skew `{_fmt_pct(sm.get('fg_minus_raw_skew'))}` | Purchase Oblig/Rev `{_fmt_pct(sm.get('purchase_obligations_pct_rev'))}` | Non-Mkt Eq/Assets `{_fmt_pct(sm.get('nonmarketable_equity_pct_assets'))}`"
             )
         elif sc == "BANK_FINANCIAL":
             lines.append(
-                f"- **Bank Balance Sheet & Capital**: `TCE = {_fmt_money(sm.get('tangible_common_equity'))}` | **`P/TBV = {_fmt_num(sm.get('p_tbv'))}x`** (`P/B = {_fmt_num(sm.get('p_b'))}x`) | **`ROTCE = {_fmt_pct(sm.get('rotce'))}`** (`ROE = {_fmt_pct(sm.get('roe'))}`) | `AOCI/TCE = {_fmt_pct(sm.get('aoci_pct_tce'))}` | `NIM Proxy = {_fmt_pct(sm.get('nim_proxy'), 2)}` | `Credit Prov/NII = {_fmt_pct(sm.get('credit_provision_pct_nii'))}` | `Loans/Deposits = {_fmt_pct(sm.get('loans_to_deposits'))}`"
+                f"- **Bank Balance Sheet & Capital**: `TCE = {_fmt_money(sm.get('tangible_common_equity'))}` | **`P/TBV = {_fmt_mult(sm.get('p_tbv'))}`** (`P/B = {_fmt_mult(sm.get('p_b'))}`) | **`ROTCE = {_fmt_pct(sm.get('rotce'))}`** (`ROE = {_fmt_pct(sm.get('roe'))}`) | `AOCI/TCE = {_fmt_pct(sm.get('aoci_pct_tce'))}` | `NIM Proxy = {_fmt_pct(sm.get('nim_proxy'), 2)}` | `Credit Prov/NII = {_fmt_pct(sm.get('credit_provision_pct_nii'))}` | `Loans/Deposits = {_fmt_pct(sm.get('loans_to_deposits'))}`"
             )
         elif sc == "REIT":
             lines.append(
-                f"- **REIT Cash Flows & Payout**: `FFO = {_fmt_money(sm.get('ffo'))}` (`{_fmt_ps(sm.get('ffo_per_share'))}/sh`, **`P/FFO = {_fmt_num(sm.get('p_ffo'))}x`**) | `AFFO Proxy = {_fmt_money(sm.get('affo_proxy'))}` (`{_fmt_ps(sm.get('affo_per_share'))}/sh`, `P/AFFO = {_fmt_num(sm.get('p_affo'))}x`) | `Div/FFO = {_fmt_pct(sm.get('dividend_payout_ffo'))}` | `Div/AFFO = {_fmt_pct(sm.get('dividend_payout_affo'))}` | `NetDebt/EBITDA = {_fmt_num(sm.get('net_debt_to_ebitda_proxy'))}x`"
+                f"- **REIT Cash Flows & Payout**: `FFO = {_fmt_money(sm.get('ffo'))}` (`{_fmt_ps_sh(sm.get('ffo_per_share'))}`, **`P/FFO = {_fmt_mult(sm.get('p_ffo'))}`**) | `AFFO Proxy = {_fmt_money(sm.get('affo_proxy'))}` (`{_fmt_ps_sh(sm.get('affo_per_share'))}`, `P/AFFO = {_fmt_mult(sm.get('p_affo'))}`) | `Div/FFO = {_fmt_pct(sm.get('dividend_payout_ffo'))}` | `Div/AFFO = {_fmt_pct(sm.get('dividend_payout_affo'))}` | `NetDebt/EBITDA = {_fmt_mult(sm.get('net_debt_to_ebitda_proxy'))}`"
             )
         elif sc == "BIOTECH_PHARMA":
             lines.append(
@@ -3024,7 +3082,7 @@ def format_xray_markdown(payload: dict) -> str:
             )
         else:
             lines.append(
-                f"- **Operating Snapshot**: `EV/Sales = {_fmt_num(sm.get('ev_sales'))}x` | `P/FCF = {_fmt_num(sm.get('p_fcf'), 1)}x` | `P/(FCF-SBC) = {_fmt_num(sm.get('p_fcf_after_sbc'), 1)}x` | `5Y GM Range = {_fmt_pct(sm.get('gross_margin_5y_min'))}–{_fmt_pct(sm.get('gross_margin_5y_max'))}` | `RNOA - r_F = {_fmt_pct(sm.get('rnoa_spread_vs_rf'))}`"
+                f"- **Operating Snapshot**: `EV/Sales = {_fmt_mult(sm.get('ev_sales'))}` | `P/FCF = {_fmt_mult(sm.get('p_fcf'), 1)}` | `P/(FCF-SBC) = {_fmt_mult(sm.get('p_fcf_after_sbc'), 1)}` | `5Y GM Range = {_fmt_pct(sm.get('gross_margin_5y_min'))}–{_fmt_pct(sm.get('gross_margin_5y_max'))}` | `RNOA - r_F = {_fmt_pct(sm.get('rnoa_spread_vs_rf'))}`"
             )
         for sf in sec_sp.get("sector_flags", []):
             lines.append(f"  - **Sector Alert**: {sf}")
@@ -3042,7 +3100,7 @@ def format_xray_markdown(payload: dict) -> str:
             f"  - R&D/Rev = `{_fmt_pct(qa['rd_pct_rev_latest'])}` (`Δ {_fmt_pct(qa['rd_pct_rev_delta'])}`) | SG&A/Rev = `{_fmt_pct(qa['sga_pct_rev_latest'])}` (`Δ {_fmt_pct(qa['sga_pct_rev_delta'])}`) | Adv Reserve = `{_fmt_money(qa.get('adv_reserve_latest'))}` | LIFO Reserve = `{_fmt_money(qa.get('lifo_reserve_latest'))}`"
         )
         lines.append(
-            f"- **Quantitative Sustainability S-Score**: **`{sa['s_score_numeric']:.3f} / 1.00`** (**{sa['sustainability_regime']}**) — Sales Growth `{_fmt_pct(sa['sales_growth'])}`, NOA Growth `{_fmt_pct(sa['noa_growth'])}`, `ΔOPM {_fmt_pct(sa['delta_opm'])}`, `ΔATO {_fmt_num(sa['delta_ato'])}x`"
+            f"- **Quantitative Sustainability S-Score**: **`{sa['s_score_numeric']:.3f} / 1.00`** (**{sa['sustainability_regime']}**) — Sales Growth `{_fmt_pct(sa['sales_growth'])}`, NOA Growth `{_fmt_pct(sa['noa_growth'])}`, `ΔOPM {_fmt_pct(sa['delta_opm'])}`, `ΔATO {_fmt_mult(sa['delta_ato'])}`"
         )
         for w in sa["warnings"]:
             lines.append(f"  - **S-Score Warning**: {w}")
@@ -3068,14 +3126,14 @@ def format_xray_markdown(payload: dict) -> str:
             else ""
         )
         lines.append(
-            f"- **Probability-Weighted Lattice (`25% Bear / 50% Base / 25% Bull`)**: **`{_fmt_ps(lat.get('prob_weighted_per_share'))}/sh`** (`{_fmt_pct(lat.get('prob_weighted_upside_pct'))}` vs price; Jensen vs Base gap `{_fmt_ps(lat.get('jensen_vs_base_gap_ps'))}`{skew_str})"
+            f"- **Probability-Weighted Lattice (`25% Bear / 50% Base / 25% Bull`)**: **`{_fmt_ps_sh(lat.get('prob_weighted_per_share'))}`** (`{_fmt_pct(lat.get('prob_weighted_upside_pct'))}` vs price; Jensen vs Base gap `{_fmt_ps(lat.get('jensen_vs_base_gap_ps'))}`{skew_str})"
         )
 
     ro = pro.get("real_options") or {}
     if ro.get("available") and (ro.get("embedded_option_pct_mktcap", 0.0) >= 0.25 or (ro.get("bs_rnpv_pricer") or {}).get("provided")):
         lines.append("\n### Embedded Real-Options & Reverse-Engineered Break-Even Hurdles")
         lines.append(
-            f"- **Core vs. Option Split**: Core Accounting Floor `{_fmt_ps(ro['core_floor_per_share'])}/sh` ({ro['core_floor_basis']}) | **Unrecorded Embedded Option = `{_fmt_money(ro['embedded_option_total_usd'])}` (`{_fmt_ps(ro['embedded_option_per_share'])}/sh`, `{_fmt_pct(ro['embedded_option_pct_mktcap'])}` of MktCap)** -> `{ro['option_regime']}`"
+            f"- **Core vs. Option Split**: Core Accounting Floor `{_fmt_ps_sh(ro['core_floor_per_share'])}` ({ro['core_floor_basis']}) | **Unrecorded Embedded Option = `{_fmt_money(ro['embedded_option_total_usd'])}` (`{_fmt_ps_sh(ro['embedded_option_per_share'])}`, `{_fmt_pct(ro['embedded_option_pct_mktcap'])}` of MktCap)** -> `{ro['option_regime']}`"
         )
         if ro.get("hurdle_matrix"):
             lines.append("| Horizon | Exit Assumption | Req. Future Equity Value | Req. New Annual NI | Req. New Annual Revenue | vs Current Revenue |")
@@ -3089,7 +3147,7 @@ def format_xray_markdown(payload: dict) -> str:
         if bs_p.get("provided"):
             inp = bs_p["inputs"]
             lines.append(
-                f"- **Black-Scholes / rNPV Boundary (`S_PV={_fmt_money(inp['option_pv_usd'])}`, `K={_fmt_money(inp['option_capex_usd'])}`, `T={inp['horizon_years']:.1f}y`, `σ={inp['volatility']:.0%}`, `p={inp['prob_success']:.0%}`)**: `Gross BS = {_fmt_money(bs_p['gross_bs_value'])}` | `N(d2) Exercise Prob = {_fmt_pct(bs_p.get('n_d2'))}` | `rNPV Option Value = {_fmt_ps(bs_p['option_value_per_share'])}/sh` -> **`SOTP Intrinsic = {_fmt_ps(bs_p['sotp_value_per_share'])}/sh`** (`{_fmt_pct(bs_p.get('sotp_vs_price_pct'))}` vs price)"
+                f"- **Black-Scholes / rNPV Boundary (`S_PV={_fmt_money(inp['option_pv_usd'])}`, `K={_fmt_money(inp['option_capex_usd'])}`, `T={inp['horizon_years']:.1f}y`, `σ={inp['volatility']:.0%}`, `p={inp['prob_success']:.0%}`)**: `Gross BS = {_fmt_money(bs_p['gross_bs_value'])}` | `N(d2) Exercise Prob = {_fmt_pct(bs_p.get('n_d2'))}` | `rNPV Option Value = {_fmt_ps_sh(bs_p['option_value_per_share'])}` -> **`SOTP Intrinsic = {_fmt_ps_sh(bs_p['sotp_value_per_share'])}`** (`{_fmt_pct(bs_p.get('sotp_vs_price_pct'))}` vs price)"
             )
             if bs_p.get("sensitivity_grid"):
                 vol_cols = list(bs_p["sensitivity_grid"][0]["sotp_per_share_by_vol"].keys())
@@ -3107,7 +3165,7 @@ def format_xray_markdown(payload: dict) -> str:
         altm = for_sec.get("altman") or {}
         lev = for_sec.get("leverage", {})
         lease_str = (
-            f" | Lease-Adj Debt/EBITDA: `{_fmt_num(lev.get('lease_adjusted_debt_ebitda'))}x`"
+            f" | Lease-Adj Debt/EBITDA: `{_fmt_mult(lev.get('lease_adjusted_debt_ebitda'))}`"
             if lev.get("lease_adjusted_debt_ebitda") is not None
             else ""
         )
@@ -3313,8 +3371,9 @@ def format_xray_markdown(payload: dict) -> str:
         if ex21_diff.get("available"):
             bloat_tag = " **[SUBSIDIARY BLOAT]**" if ex21_diff.get("subsidiary_bloat_flag") else ""
             delta_s = f"{ex21_diff['delta_count']:+d}" if ex21_diff.get("delta_count") is not None else "N/A"
+            ex_lbl = "Exhibit 8.1 (20-F)" if "ex8" in str(ex21_diff.get("latest_filename") or "").lower() else "Exhibit 21"
             lines.append(
-                f"- **Exhibit 21 Subsidiary Footprint**: Total `{ex21_diff.get('latest_count', 0)}` (YoY `{delta_s}`) | Offshore/Conduit `{ex21_diff.get('offshore_latest', 0)}` (`{_fmt_pct(ex21_diff.get('offshore_share_latest'))}`){bloat_tag}"
+                f"- **{ex_lbl} Subsidiary Footprint**: Total `{ex21_diff.get('latest_count', 0)}` (YoY `{delta_s}`) | Offshore/Conduit `{ex21_diff.get('offshore_latest', 0)}` (`{_fmt_pct(ex21_diff.get('offshore_share_latest'))}`){bloat_tag}"
             )
         if disc_q.get("available"):
             pa_inf = disc_q.get("asc606_principal_agent") or {}
@@ -3331,8 +3390,14 @@ def format_xray_markdown(payload: dict) -> str:
             sop_s = f"{pxy['say_on_pay_approval_pct']:.1f}%" if pxy.get("say_on_pay_approval_pct") is not None else "N/A"
             pr_s = f"{pxy['ceo_pay_ratio']}:1" if pxy.get("ceo_pay_ratio") is not None else "N/A"
             lines.append(
-                f"- **DEF 14A Proxy Governance Audit (`{pxy.get('filing_date') or 'N/A'}`)**: Pledging `{bool(pxy.get('share_pledging_flag'))}` | Dual-Class `{bool(pxy.get('dual_class_flag'))}` | Staggered Board `{bool(pxy.get('staggered_board_flag'))}` | Say-on-Pay `{sop_s}` | CEO Pay Ratio `{pr_s}` | Non-GAAP Bonus Metrics `{', '.join(pxy.get('nongaap_bonus_metrics') or []) or 'None'}` | Proxy Item 404 RPT `{bool(pxy.get('proxy_rpt_flag'))}`"
+                f"- **DEF 14A Proxy Governance Audit (`{pxy.get('filing_date') or 'N/A'}`)**: Pledging `{pxy.get('pledging_status', 'N/A')}` | Dual-Class `{bool(pxy.get('dual_class_flag'))}` | Staggered Board `{bool(pxy.get('staggered_board_flag'))}` | Say-on-Pay `{sop_s}` | CEO Pay Ratio `{pr_s}` | Non-GAAP Bonus Metrics `{', '.join(pxy.get('nongaap_bonus_metrics') or []) or 'None'}` | Proxy Item 404 RPT `{bool(pxy.get('proxy_rpt_flag'))}`"
             )
+            sct = pxy.get("sct_ceo_comp") or {}
+            if sct.get("available"):
+                sct_div = " **[PAY-FOR-NON-PERFORMANCE DIVERGENCE]**" if sct.get("pay_performance_divergence_flag") else ""
+                lines.append(
+                    f"  - **CEO Summary Comp Table (`{sct.get('ceo_name')}`, {sct.get('latest_year')})**: Total `{_fmt_money(sct.get('latest_total_usd'))}` (`YoY {_fmt_pct(sct.get('yoy_total_change_pct'))}`) | Equity Share `{_fmt_pct(sct.get('equity_pay_share_pct'))}`{sct_div}"
+                )
             for gf in pxy.get("governance_risk_flags", []):
                 lines.append(f"  - **Proxy Flag**: {gf}")
 
@@ -3401,18 +3466,18 @@ def format_xray_markdown(payload: dict) -> str:
         t_opm_d = (t_last["opm"] - t_prev["opm"]) if (t_prev and t_last["opm"] is not None and t_prev["opm"] is not None) else None
         t_ev_sales = _safe_div(val.get("enterprise_p_noa"), t_last.get("revenue")) if (val.get("available") and t_last.get("revenue")) else None
         lines.append(
-            f"| **{m['ticker']} (Target)** | **{_fmt_pct(t_last.get('rnoa'))}** | **{_fmt_pct(t_last.get('opm'))}** | **{_fmt_pct(t_opm_d)}** | **{_fmt_pct(t_last.get('sbc_pct_rev'))}** | **{_fmt_num(for_sec.get('working_capital', {}).get('dso_latest') if for_sec.get('available') else None, 1)}** | **{_fmt_pct(for_sec.get('sloan_accruals_ratio') if for_sec.get('available') else None)}** | **{_fmt_num(for_sec.get('beneish', {}).get('m_score') if for_sec.get('available') else None)}** | **{_fmt_num(t_ev_sales)}x** | **{_fmt_num(val.get('p_b'))}x** | **{_fmt_num(val.get('p_e'))}x** | **{_fmt_pct(val.get('g_implied'))}** |"
+            f"| **{m['ticker']} (Target)** | **{_fmt_pct(t_last.get('rnoa'))}** | **{_fmt_pct(t_last.get('opm'))}** | **{_fmt_pct(t_opm_d)}** | **{_fmt_pct(t_last.get('sbc_pct_rev'))}** | **{_fmt_num(for_sec.get('working_capital', {}).get('dso_latest') if for_sec.get('available') else None, 1)}** | **{_fmt_pct(for_sec.get('sloan_accruals_ratio') if for_sec.get('available') else None)}** | **{_fmt_num(for_sec.get('beneish', {}).get('m_score') if for_sec.get('available') else None)}** | **{_fmt_mult(t_ev_sales)}** | **{_fmt_mult(val.get('p_b'))}** | **{_fmt_mult(val.get('p_e'))}** | **{_fmt_pct(val.get('g_implied'))}** |"
         )
         for pr in peer["peers"]:
             if "error" in pr:
                 lines.append(f"| {pr['ticker']} | Error: {pr['error']} | | | | | | | | | | |")
             else:
                 lines.append(
-                    f"| {pr['ticker']} | {_fmt_pct(pr['rnoa'])} | {_fmt_pct(pr['opm'])} | {_fmt_pct(pr['opm_delta'])} | {_fmt_pct(pr['sbc_pct_rev'])} | {_fmt_num(pr['dso'], 1)} | {_fmt_pct(pr['sloan_accruals'])} | {_fmt_num(pr['m_score'])} | {_fmt_num(pr.get('ev_sales'))}x | {_fmt_num(pr['p_b'])}x | {_fmt_num(pr['p_e'])}x | {_fmt_pct(pr['g_implied'])} |"
+                    f"| {pr['ticker']} | {_fmt_pct(pr['rnoa'])} | {_fmt_pct(pr['opm'])} | {_fmt_pct(pr['opm_delta'])} | {_fmt_pct(pr['sbc_pct_rev'])} | {_fmt_num(pr['dso'], 1)} | {_fmt_pct(pr['sloan_accruals'])} | {_fmt_num(pr['m_score'])} | {_fmt_mult(pr.get('ev_sales'))} | {_fmt_mult(pr['p_b'])} | {_fmt_mult(pr['p_e'])} | {_fmt_pct(pr['g_implied'])} |"
                 )
         pm = peer["medians"]
         lines.append(
-            f"| *Peer Median* | *{_fmt_pct(pm['rnoa'])}* | *{_fmt_pct(pm['opm'])}* | *{_fmt_pct(pm['opm_delta'])}* | *{_fmt_pct(pm['sbc_pct_rev'])}* | *{_fmt_num(pm['dso'], 1)}* | *{_fmt_pct(pm['sloan_accruals'])}* | *{_fmt_num(pm['m_score'])}* | *{_fmt_num(pm.get('ev_sales'))}x* | *{_fmt_num(pm['p_b'])}x* | *{_fmt_num(pm['p_e'])}x* | *{_fmt_pct(pm['g_implied'])}* |"
+            f"| *Peer Median* | *{_fmt_pct(pm['rnoa'])}* | *{_fmt_pct(pm['opm'])}* | *{_fmt_pct(pm['opm_delta'])}* | *{_fmt_pct(pm['sbc_pct_rev'])}* | *{_fmt_num(pm['dso'], 1)}* | *{_fmt_pct(pm['sloan_accruals'])}* | *{_fmt_num(pm['m_score'])}* | *{_fmt_mult(pm.get('ev_sales'))}* | *{_fmt_mult(pm['p_b'])}* | *{_fmt_mult(pm['p_e'])}* | *{_fmt_pct(pm['g_implied'])}* |"
         )
         for out in peer["outliers"]:
             lines.append(f"- **Peer Divergence**: {out}")

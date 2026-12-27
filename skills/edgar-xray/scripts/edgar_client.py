@@ -2345,7 +2345,7 @@ def fetch_exhibit_21(
     use_cache: bool = True,
     cache_dir: Path | None = DEFAULT_CACHE_DIR,
 ) -> dict | None:
-    """Fetch Exhibit 21 subsidiary list HTML/text from a 10-K/20-F accession directory safely."""
+    """Fetch Exhibit 21 (or foreign 20-F Exhibit 8.1) subsidiary list HTML/text safely."""
     acc = (filing_meta or {}).get("accession")
     if not acc:
         return None
@@ -2354,14 +2354,19 @@ def fetch_exhibit_21(
     except Exception:
         return None
 
+    is_20f = "20-F" in str(filing_meta.get("form") or "").upper()
     primary_doc = str(filing_meta.get("primary_document") or "").split("/")[-1].lower()
     ex21_pat = re.compile(
-        r"(?:exhibit|(?:19|20)\d{2}[-_.]?ex|(?<![0-9])ex)[-_.]?21(?:(?=10x?k)|[-_.]?[12](?=[._-]|fy|sub|\b|$)|(?=[._-]|fy|sub|\b|$))|subsidiar",
+        r"(?:exhibit|exh|(?:19|20)\d{2}[-_.]?ex|(?<![0-9])ex)[-_.]?21(?:[-_.]?[12])?(?=[._-]|x(?=\d|10x?k)|10x?k|fy|q[1-4]|sub|\d{4,8}|\b|$)|subsidiar",
+        re.IGNORECASE,
+    )
+    ex8_20f_pat = re.compile(
+        r"(?:exhibit|exh|(?:19|20)\d{2}[-_.]?ex|(?<![0-9])ex)[-_.]?8(?:[-_.]?1)?(?![0-9])(?![-_.]\d(?!\d{3}))(?=[._-]|x(?=\d|20f)|20f|fy|sub|\d{4,8}|\b|$)",
         re.IGNORECASE,
     )
     r_report_pat = re.compile(r"^r\d+\.htm", re.IGNORECASE)
 
-    candidates: list[tuple[int, str]] = []
+    candidates: list[tuple[int, int, str]] = []
     for item in items:
         name = str(item.get("name") or "")
         low = name.lower()
@@ -2371,7 +2376,9 @@ def fetch_exhibit_21(
             continue
         if any(skip in low for skip in ("financial_report", "metalinks", "filingsummary", "header")):
             continue
-        if not ex21_pat.search(low):
+        is_ex21 = bool(ex21_pat.search(low))
+        is_ex8 = bool(is_20f and not is_ex21 and ex8_20f_pat.search(low))
+        if not is_ex21 and not is_ex8:
             continue
         try:
             size_val = int(str(item.get("size") or "0") or "0")
@@ -2379,12 +2386,13 @@ def fetch_exhibit_21(
             size_val = 0
         if size_val > 3_000_000:
             continue
-        candidates.append((-size_val, name))
+        candidates.append((0 if is_ex21 else 1, -size_val, name))
 
     if not candidates:
         return None
     candidates.sort()
-    fname = candidates[0][1]
+    exhibit_type = "EX-21" if candidates[0][0] == 0 else "EX-8.1"
+    fname = candidates[0][2]
     try:
         raw_html = fetch_filing_text(
             cik_int, acc, fname, use_cache=use_cache, cache_dir=cache_dir
@@ -2393,6 +2401,7 @@ def fetch_exhibit_21(
         return None
     return {
         "filename": fname,
+        "exhibit_type": exhibit_type,
         "filing_date": filing_meta.get("filing_date"),
         "accession": acc,
         "raw_html": raw_html,

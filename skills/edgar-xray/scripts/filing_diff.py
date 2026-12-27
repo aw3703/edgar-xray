@@ -681,12 +681,22 @@ def analyze_audit_report_signals(latest_text: str, prior_text: str | None = None
 
 
 _EX21_ROW_SPLIT_RE = re.compile(r"</?(?:tr|p|div|li|br)\b[^>]*>|\r?\n", re.IGNORECASE)
+_EX21_TR_RE = re.compile(r"<tr\b[^>]*>(.*?)</tr>", re.IGNORECASE | re.DOTALL)
+_EX21_TD_RE = re.compile(r"<t[dh]\b[^>]*>(.*?)</t[dh]>", re.IGNORECASE | re.DOTALL)
 _HTML_TAG_STRIP_RE = re.compile(r"<[^>]+>")
 _EX21_HEADER_NOISE_RE = re.compile(
-    r"^(?:exhibit\s+21|list\s+of\s+subsidiaries|subsidiaries\s+of|name\s+of\s+subsidiary|"
-    r"entity\s+name|jurisdiction\s+of\s+(?:incorporation|organization)|state\s+or\s+(?:other\s+)?jurisdiction|"
-    r"page\s+\d+|significant\s+subsidiaries|\*.*)$",
+    r"^(?:ex-?21(?:\.\d+)?|ex-?8(?:\.\d+)?|.*\.html?|document|exhibit\s+(?:21|8)(?:\.\d+)?|"
+    r"list\s+of\s+subsidiaries(?:\s+and\s+consolidated\s+entities)?(?:\s+of)?|"
+    r"subsidiaries(?:\s+of\b.*)?|subsidiary\s+name|name\s+of\s+(?:subsidiary|entity)|"
+    r"entity\s+name|jurisdiction\s+of\s+(?:incorporation|organization)|"
+    r"state\s+or\s+(?:other\s+)?jurisdiction(?:\s+of\s+(?:incorporation|organization))?|"
+    r"place\s+of\s+incorporation|percentage\s+of\s+(?:ownership|voting|equity).*|"
+    r"ownership(?:\s+percentage)?|page\s+\d+|significant\s+subsidiaries|\*.*)$",
     re.IGNORECASE,
+)
+_EX21_TITLE_BANNER_RE = re.compile(
+    r"(?:\bas\s+of\s+(?:january|february|march|april|may|june|july|august|september|october|november|december)\s+\d{1,2},\s*\d{4}\b|"
+    r"^[A-Z][A-Z0-9\s,.&'-]{4,}(?:HOLDING\s+LIMITED|CORPORATION|CORP\.|INC\.)$)",
 )
 _OFFSHORE_JURIS_RE = re.compile(
     r"\b(?:cayman|british\s+virgin\s+islands|b\.?v\.?i\.?|bermuda|luxembourg|ireland|"
@@ -695,24 +705,49 @@ _OFFSHORE_JURIS_RE = re.compile(
 )
 
 
+def _clean_ex21_text(chunk: str) -> str:
+    txt = html.unescape(_HTML_TAG_STRIP_RE.sub(" ", chunk))
+    txt = txt.replace("\u200b", " ").replace("\xa0", " ").replace("\ufeff", " ")
+    return re.sub(r"\s+", " ", txt).strip(" |-–—:")
+
+
 def parse_exhibit_21_subsidiaries(raw_html: str) -> dict:
-    """Parse Exhibit 21 HTML/text into deduplicated entity rows and offshore/conduit counts."""
+    """Parse Exhibit 21 / 8.1 HTML/text into deduplicated entity rows and offshore/conduit counts."""
     if not raw_html:
         return {"available": False, "total_count": 0, "offshore_count": 0, "sample": []}
 
-    raw_rows = _EX21_ROW_SPLIT_RE.split(raw_html)
+    raw_rows: list[str] = []
+    if re.search(r"<tr\b", raw_html, re.IGNORECASE):
+        for tr_m in _EX21_TR_RE.finditer(raw_html):
+            tr_inner = tr_m.group(1)
+            td_cells = [_clean_ex21_text(td_m.group(1)) for td_m in _EX21_TD_RE.finditer(tr_inner)]
+            kept_cells = [
+                c
+                for c in td_cells
+                if c
+                and not re.fullmatch(r"(?:\(\d{1,2}\)|\d{1,3}(?:\.\d+)?%?|\*+)", c)
+                and not _EX21_HEADER_NOISE_RE.match(c)
+            ]
+            if kept_cells:
+                joined = " — ".join(kept_cells)
+                if len(kept_cells) >= 2 and all(len(c) >= 3 for c in kept_cells) or len(joined) >= 4:
+                    raw_rows.append(joined)
+    if not raw_rows:
+        for chunk in _EX21_ROW_SPLIT_RE.split(raw_html):
+            cleaned = _clean_ex21_text(chunk)
+            if cleaned:
+                raw_rows.append(cleaned)
+
     seen: set[str] = set()
     entities: list[str] = []
     offshore_count = 0
 
-    for chunk in raw_rows:
-        txt = html.unescape(_HTML_TAG_STRIP_RE.sub(" ", chunk))
-        txt = re.sub(r"\s+", " ", txt).strip(" |-–—:")
+    for txt in raw_rows:
         if len(txt) < 4 or len(txt) > 220:
             continue
         if re.fullmatch(r"[\d,.\-()%$]+", txt):
             continue
-        if _EX21_HEADER_NOISE_RE.match(txt):
+        if _EX21_HEADER_NOISE_RE.match(txt) or _EX21_TITLE_BANNER_RE.search(txt):
             continue
         key = txt.lower()
         if key in seen:
@@ -938,28 +973,68 @@ def analyze_disclosure_quality_and_governance(
 
 
 _CUST_PCT_PAT1 = re.compile(
-    r"\b(?:customer|distributor|partner|reseller|accounts?\s+receivable)\b.{0,90}?"
-    r"\b(?:accounted\s+for|represented|comprised|approximately|exceeded)\s+(?:approximately\s+|approx\.?\s+)?(\d{1,2}(?:\.\d+)?)\s*%",
+    r"\b(?:largest|single|one|two|three|individual|direct|major|primary|key)?\s*"
+    r"(?:customer|distributor|partner|reseller)s?(?:\s+[a-z0-9])?\b[^%]{0,90}?"
+    r"\b(?:accounted\s+for|represented|comprised|generated|exceeded)\s+(?:approximately\s+|approx\.?\s+)?(\d{1,2}(?:\.\d+)?)\s*%",
     re.IGNORECASE,
 )
 _CUST_PCT_PAT2 = re.compile(
-    r"\b(\d{1,2}(?:\.\d+)?)\s*%\s+of\s+(?:our\s+)?(?:total\s+)?(?:net\s+)?(?:revenue|sales|accounts\s+receivable)\b",
+    r"\b(\d{1,2}(?:\.\d+)?)\s*%\s+of\s+(?:our\s+)?(?:total\s+)?(?:net\s+)?(?:revenue|revenues|sales|accounts\s+receivable)\b",
+    re.IGNORECASE,
+)
+_CUST_SUBJECT_PAT = re.compile(
+    r"(?:\b(?:largest|single|one|two|three|top|individual|direct|end|major|primary|key)\s+(?:customer|distributor|partner|reseller|buyer|client)s?\b|"
+    r"\bcustomer\s+[a-z0-9]\b|"
+    r"\b(?:customer|distributor|partner|reseller)s?\s+(?:that\s+)?(?:accounted\s+for|represented|comprised|generated|exceeded|made\s+up)\b|"
+    r"\b(?:one|two|three)\s+entit(?:y|ies)\b|"
+    r"\bconcentration\s+of\s+(?:credit\s+risk|revenue|accounts\s+receivable)\b)",
     re.IGNORECASE,
 )
 _CUST_HYPO_PAT = re.compile(r"\b(?:could\s+account|may\s+represent|might\s+account|would\s+adversely)\b", re.IGNORECASE)
+_CUST_NEG_PAT = re.compile(
+    r"\b(?:no\s+(?:single|individual|one|external|commercial)?\s*customer|"
+    r"none\s+of\s+our\s+customers|did\s+not\s+have\s+any\s+(?:single\s+|individual\s+)?customer|"
+    r"no\s+customer\s+(?:accounted|represented|exceeded|comprised)|"
+    r"less\s+than\s+10\s*%\s+of|below\s+10\s*%\s+of)\b",
+    re.IGNORECASE,
+)
 
-_GEO_CHINA_PAT1 = re.compile(
-    r"\b(?:china|prc|taiwan|greater\s+china)\b.{0,90}?(\d{1,2}(?:\.\d+)?)\s*%",
+_GEO_CHINA_TERM_RE = re.compile(r"\b(?:greater\s+china|china|prc|taiwan)\b", re.IGNORECASE)
+_GEO_RIVAL_CLAUSE_RE = re.compile(
+    r"\b(?:europe|emea|americas|latin\s+america|middle\s+east|united\s+states|japan|international\s+operations)\b",
     re.IGNORECASE,
 )
-_GEO_CHINA_PAT2 = re.compile(
-    r"\b(\d{1,2}(?:\.\d+)?)\s*%.{0,60}?\b(?:china|prc|taiwan|greater\s+china)\b",
-    re.IGNORECASE,
-)
+_GEO_CHINA_PCT_RE = re.compile(r"\b(\d{1,2}(?:\.\d+)?)\s*%")
 _GEO_ATTRIB_US_PAT = re.compile(
     r"\battributed\s+to\s+end\s+customers\s+based\s+in\s+the\s+united\s+states\b|\bend\s+customers\s+based\s+in\s+the\s+u\.?s\.?\b",
     re.IGNORECASE,
 )
+
+
+def _extract_china_pcts(sent: str) -> list[float]:
+    """Extract percentages tightly associated with China/PRC/Taiwan clauses without bleeding from rival regions."""
+    vals: list[float] = []
+    # Split multi-region breakdowns on conjunctions/semicolons so "21% from Europe and 12% from China" stays separated
+    clauses = re.split(r";|\band\s+(?=\d{1,2}(?:\.\d+)?\s*%)|,\s*including\s+", sent, flags=re.IGNORECASE)
+    for clause in clauses:
+        if not _GEO_CHINA_TERM_RE.search(clause):
+            continue
+        for tm in _GEO_CHINA_TERM_RE.finditer(clause):
+            win = clause[max(0, tm.start() - 65): min(len(clause), tm.end() + 75)]
+            # If the narrow window starts with a rival region percentage ("21% from Europe and 12% from China"), trim after the rival region
+            for pm in _GEO_CHINA_PCT_RE.finditer(win):
+                pct_val = float(pm.group(1))
+                if not (5.0 <= pct_val <= 99.9):
+                    continue
+                between = (
+                    win[pm.end(): tm.start() - max(0, tm.start() - 65)]
+                    if pm.end() <= (tm.start() - max(0, tm.start() - 65))
+                    else win[tm.end() - max(0, tm.start() - 65): pm.start()]
+                )
+                if _GEO_RIVAL_CLAUSE_RE.search(between) and "outside the" not in between.lower():
+                    continue
+                vals.append(pct_val)
+    return vals
 
 
 def analyze_concentration_exposure(latest_text: str, prior_text: str | None = None) -> dict:
@@ -974,23 +1049,25 @@ def analyze_concentration_exposure(latest_text: str, prior_text: str | None = No
 
     for sent in _split_sentences(latest_text, max_sentences=1800):
         low = sent.lower()
-        if any(k in low for k in ("customer", "distributor", "partner", "reseller", "accounts receivable", "concentration")):
-            if not _CUST_HYPO_PAT.search(low):
-                hits1 = [float(x) for x in _CUST_PCT_PAT1.findall(sent) if 5.0 <= float(x) <= 99.9]
-                hits2 = (
-                    [float(x) for x in _CUST_PCT_PAT2.findall(sent) if 5.0 <= float(x) <= 99.9]
-                    if re.search(r"\b(?:customer|distributor|partner|reseller|one\s+entity|two\s+|three\s+)\b", low)
-                    else []
+        if any(k in low for k in ("customer", "distributor", "partner", "reseller", "concentration")):
+            if not _CUST_HYPO_PAT.search(low) and not _CUST_NEG_PAT.search(low) and _CUST_SUBJECT_PAT.search(sent):
+                sent_cust = re.sub(
+                    r"\bcustomer\s+(?:support|service|acquisition|care|deposits|satisfaction)\b[^.;,]*",
+                    " ",
+                    sent,
+                    flags=re.IGNORECASE,
                 )
+                hits1 = [float(x) for x in _CUST_PCT_PAT1.findall(sent_cust) if 5.0 <= float(x) <= 99.9]
+                hits2 = [float(x) for x in _CUST_PCT_PAT2.findall(sent_cust) if 5.0 <= float(x) <= 99.9]
                 vals = hits1 + hits2
                 if vals:
                     customer_pcts.extend(vals)
                     if len(customer_snips) < 3 and sent not in customer_snips:
                         customer_snips.append(sent)
-        if any(k in low for k in ("china", "prc", "taiwan", "greater china")) and any(
-            u in low for u in ("revenue", "sales", "supplier", "manufactur", "assembl", "foundry", "facility")
+        if _GEO_CHINA_TERM_RE.search(sent) and any(
+            u in low for u in ("revenue", "sales", "supplier", "manufactur", "assembl", "foundry", "facility", "market")
         ) and not _GEO_ATTRIB_US_PAT.search(low):
-            g_vals = [float(x) for x in (_GEO_CHINA_PAT1.findall(sent) + _GEO_CHINA_PAT2.findall(sent)) if 5.0 <= float(x) <= 99.9]
+            g_vals = _extract_china_pcts(sent)
             if g_vals:
                 geo_pcts.extend(g_vals)
                 if len(geo_snips) < 2 and sent not in geo_snips:

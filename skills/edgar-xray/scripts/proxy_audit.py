@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 
 from filing_diff import _split_sentences, html_to_clean_text
+from table_parser import extract_sct_ceo_comp
 
 
 _PLEDGE_MENTION_RE = re.compile(
@@ -100,8 +101,12 @@ _PROXY_RPT_NOISE_RE = re.compile(
 )
 
 
-def analyze_proxy_statement(raw_html: str, filing_meta: dict | None = None) -> dict:
-    """Analyze latest DEF 14A HTML for share pledging, entrenchment, Non-GAAP bonuses, Say-on-Pay, and Item 404 RPT."""
+def analyze_proxy_statement(
+    raw_html: str,
+    filing_meta: dict | None = None,
+    annual_records: list[dict] | None = None,
+) -> dict:
+    """Analyze latest DEF 14A HTML for share pledging, entrenchment, Non-GAAP bonuses, SCT CEO pay, and Item 404 RPT."""
     if not raw_html:
         return {"available": False, "reason": "Empty DEF 14A document."}
 
@@ -222,6 +227,10 @@ def analyze_proxy_statement(raw_html: str, filing_meta: dict | None = None) -> d
     if rpt_snips:
         governance_flags.append("Principal Item 404 Related-Party Transaction(s) Disclosed in DEF 14A")
 
+    sct_ceo_comp = extract_sct_ceo_comp(raw_html, annual_records=annual_records)
+    if sct_ceo_comp.get("pay_performance_divergence_flag") and sct_ceo_comp.get("pay_divergence_note"):
+        governance_flags.append(sct_ceo_comp["pay_divergence_note"])
+
     return {
         "available": True,
         "filing_date": (filing_meta or {}).get("filing_date"),
@@ -238,6 +247,7 @@ def analyze_proxy_statement(raw_html: str, filing_meta: dict | None = None) -> d
         "say_on_pay_approval_pct": sop_pct,
         "say_on_pay_dissent_flag": sop_dissent_flag,
         "ceo_pay_ratio": ceo_pay_ratio,
+        "sct_ceo_comp": sct_ceo_comp,
         "proxy_rpt_flag": bool(rpt_snips),
         "proxy_rpt_snippets": rpt_snips,
         "governance_risk_flags": governance_flags,

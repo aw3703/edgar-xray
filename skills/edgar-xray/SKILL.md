@@ -1,0 +1,59 @@
+---
+name: edgar-xray
+description: >-
+  Run institutional US equity fundamental valuation, CFA Level I-III quantitative
+  diagnostics, forensic accounting screens, 10-K/8-K/Form 4 audits, real zero-key
+  public Alt-Data checks, and multi-ticker watchlist correlation analysis directly from
+  official SEC EDGAR XBRL filings. Use when analyzing a US stock's valuation, testing
+  implied growth expectations, screening for accounting/earnings-management red flags, or
+  running a short-risk / portfolio correlation review.
+---
+
+# EDGAR X-Ray — The Investor's First Exam (US Equity Diligence)
+
+Deterministic, zero-dependency Python 3.10+ equity diligence workflow over live SEC EDGAR XBRL statements, raw `10-K`/`8-K`/`Form 4`/`Form 144` filings, CFA Level I–III metrics (including Piotroski 0–9 F-Score, Quick/Current ratios, DOL/DFL, Refinancing Cliff, Net Shareholder Yield, 6M Max Drawdown & 95% CVaR), market liquidity/volatility feeds, and SIC-routed public Alt-Data APIs.
+
+## Strict Compliance, Zero-MNPI & Verification Rules
+
+1. **Never assert criminal fraud or misconduct** unless already established in SEC enforcement actions, DOJ indictments, or restated filings. Frame findings objectively as **accounting-quality anomalies, reserve shifts, restatement risk factors, or valuation expectations**.
+2. **Never give personalized buy/sell financial advice**. Report deterministic valuation anchors, implied expectations, scenario ranges, and risk-management bounds.
+3. **Zero-MNPI Rule**: Primary research recommendations must strictly forbid soliciting confidential non-public information from current or recent insiders.
+4. **Never fabricate numbers or cite unverified ratios**: Always run the scripts and cite only numbers, filing dates, and exact text snippets returned by the scripts.
+5. **Verify exact identities and guardrails**: Confirm `Identity Audit == $0.00`, check `currency_warning` / `--ads-ratio` for `20-F` ADRs, and respect Financial Sector (`SIC 6000–6999`) and Negative `NOA` (`NOA <= 0`) exclusions.
+
+## Workflows
+
+Read [methodology.md](./references/methodology.md) when you need the exact equations behind operating reformulation, `g_implied`, `w`, `r(g)`, CFA Level I–III metrics, or forensic models.
+
+### 1. Fast Core Valuation & CFA Triage (`value_engine.py`)
+```bash
+export SEC_EDGAR_USER_AGENT="YourResearchApp/1.0 (you@domain.com)"
+python3 <skill_dir>/scripts/value_engine.py TICKER
+```
+Useful flags:
+- `--use-ttm`: anchor `E_1` on latest `10-Q` Trailing Twelve Months Net Income.
+- `--ads-ratio FLOAT`: ordinary-shares-per-ADS divisor for foreign `20-F` filers (e.g., `8` for `BABA`).
+- `--cik CIK`: resolve delisted or acquired issuers directly by SEC CIK.
+- `--price FLOAT` / `--no-quote`: supply an offline price or run purely on SEC EDGAR filings.
+- `--required-return 0.09` / `--enterprise-return 0.08` / `--risk-free-rate 0.043` / `--forward-ni FLOAT`.
+
+### 2. Full Institutional X-Ray + Real Public Alt-Data (`xray_engine.py`)
+```bash
+python3 <skill_dir>/scripts/xray_engine.py TICKER --mode both --alt-data
+```
+Additional flags:
+- `--mode both|long|short`: tailor diligence output.
+- `--peers T1,T2,T3`: override automatic industry peer basket.
+- `--alt-data`: enable zero-key SIC-routed public Alt-Data (`USASpending.gov`, Wikimedia pageviews, HN Algolia, `CFPB`, `ClinicalTrials`/`OpenFDA`, live `^TNX` 10Y Treasury yield) alongside CIK-exact `Form 144` / `SC 13D/13G` / IPO 180-day lockup checks. Use `--alt-data-all` to run all connectors regardless of SIC.
+- `--max-loss-bps 100`: mark-to-market loss budget for 2-sigma volatility short sizing (default `100` bps = `1.0%` NAV).
+- `--skip-10k` / `--skip-form4` / `--format json`.
+
+### 3. Multi-Ticker Watchlist & Squeeze-Correlation Screen
+```bash
+python3 <skill_dir>/scripts/xray_engine.py --watchlist NVDA,AVGO,PANW,SMCI,DUOL
+```
+Ranks up to 50 tickers by active forensic/governance alerts (including `Silent XBRL Restatements` and `Form 144 / 8-K / NT` counts), computes `ADTV` liquidity, `Risk-Parity` inverse-vol weights, and flags correlated short-squeeze exposure (`rho >= 0.65`) over 6-month daily returns. Add `--deep-watchlist` to include full `10-K` and `Form 4` scans across every ticker.
+
+### 4. Delivering Institutional Memos
+- For Long Value / Compounder evaluation, structure the memo using [long-value-memo-template.md](./references/long-value-memo-template.md) (including the CFA Level III Behavioral Pre-Mortem Checklist).
+- For Short / Accounting-Risk / Overvaluation diligence, structure the memo using [short-pitch-template.md](./references/short-pitch-template.md) (including the 5-Axis Evaluator, Tiered Catalysts, and Crowd/Mob Regime Guardrail).

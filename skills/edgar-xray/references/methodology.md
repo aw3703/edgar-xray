@@ -78,3 +78,11 @@ Rather than guessing terminal perpetuity growth rates or CAPM betas:
 All Alt-Data connectors use free, unauthenticated public/government APIs with local 24h caching (`ttl=86400`), bounded timeouts, and strict anti-hallucination rules:
 - Generic single-word corporate names prone to noisy search overlap (e.g., `Apple`, `Block`, `Target`, `Visa`, `Meta`, `Oracle`) are explicitly skipped on full-text forums like Hacker News (`skipped_ambiguous`).
 - Every active signal prints its exact data source, exact query string, date window, and raw observation count.
+
+---
+
+## 6. Vertical Sector Models, Real-Options & 2-Year 10-K Footnote Diffing
+
+- **5-Sector Routing (`sector_models.py`)**: Checks `REIT` (`SIC 6798`) prior to `BANK_FINANCIAL` (`SIC 6000–6999`), then routes `SAAS_CYBER` (`737x`), `SEMI_AI_HARDWARE`, `BIOTECH_PHARMA`, and `GENERAL_CORPORATE`. Computes Rule-of-40 vs. Post-SBC Rule-of-40, `P/(FCF-SBC)`, `P/TBV`, `ROTCE`, `AOCI/TCE`, REIT `FFO/AFFO`, and Biotech OCF cash runway in quarters.
+- **Unrecorded Real-Options & Break-Even Hurdles (`real_options.py`)**: Splits market value into Core Accounting Floor (max positive `4% GDP` or Base Lattice, with unlevered/book floor fallback) plus Embedded Option $O_{\text{mkt}} = (P_0 - V_{\text{core}}) \times N_{\text{shares}}$, solves required incremental NI and Revenue at horizon $T \in \{5,7,10\}$ years under $\text{ReqRev}_T = [O_{\text{mkt}}(1+r_E)^T / \text{PE}_{\text{exit}}] / \text{NM}$, and provides Black-Scholes / rNPV boundary pricing $p \cdot [S N(d_1) - K e^{-r_f T} N(d_2)]$.
+- **2-Year Footnote Diff & Two-Stage Interrogation (`filing_diff.py`, `interrogation.py`)**: Skips Table of Contents entries to isolate 8 key 10-K sections across 2 consecutive annual filings, computes section churn, Jaccard-novel added/removed sentences, numeric shifts, and pairs `8-K Item 2.02` releases (plus optional local transcripts) with deterministic XBRL reality checks.

@@ -6,8 +6,6 @@ from __future__ import annotations
 import argparse
 from dataclasses import asdict
 from datetime import date
-from html.parser import HTMLParser
-import html
 import json
 import math
 import re
@@ -29,6 +27,7 @@ from edgar_client import (  # noqa: E402
     extract_sec_events,
     fetch_company_facts,
     fetch_dated_log_returns,
+    fetch_earnings_release_exhibits,
     fetch_filing_text,
     fetch_market_quote,
     fetch_recent_form4_transactions,
@@ -36,6 +35,17 @@ from edgar_client import (  # noqa: E402
     lookup_cik,
     resolve_entity,
 )
+from filing_diff import (  # noqa: E402
+    analyze_management_commentary,
+    compute_yoy_10k_diff,
+    html_to_clean_text,
+)
+from interrogation import (  # noqa: E402
+    build_interrogation_dossier,
+    run_openai_compatible_audit,
+)
+from real_options import compute_real_options_analysis  # noqa: E402
+from sector_models import compute_sector_diagnostics  # noqa: E402
 from value_engine import (  # noqa: E402
     _clamp,
     _fmt_money,
@@ -64,57 +74,6 @@ CURATED_PEER_BASKETS: list[tuple[set[str], list[str]]] = [
     ({"DUOL", "COUR", "MTCH", "PINS", "RDDT"}, ["COUR", "PINS", "MTCH", "RDDT"]),
     ({"DECK", "NKE", "LULU", "CROX", "UAA"}, ["NKE", "LULU", "CROX", "UAA"]),
 ]
-
-
-class _VisibleTextExtractor(HTMLParser):
-    """Fast stdlib HTML-to-text parser skipping scripts, styles, and hidden iXBRL headers."""
-
-    def __init__(self) -> None:
-        super().__init__(convert_charrefs=False)
-        self._skip_stack: list[str] = []
-        self._chunks: list[str] = []
-
-    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        t = tag.lower()
-        style = dict(attrs).get("style") or ""
-        if self._skip_stack:
-            # Track nested matching tags while inside a hidden block
-            if t == self._skip_stack[-1]:
-                self._skip_stack.append(t)
-            return
-        if t in {"script", "style", "ix:header", "ix:hidden"} or "display:none" in style.replace(" ", "").lower():
-            self._skip_stack.append(t)
-        elif t in {"p", "div", "br", "tr", "li", "h1", "h2", "h3", "h4", "td", "th"}:
-            self._chunks.append(" ")
-
-    def handle_endtag(self, tag: str) -> None:
-        t = tag.lower()
-        if self._skip_stack and t == self._skip_stack[-1]:
-            self._skip_stack.pop()
-
-    def handle_data(self, data: str) -> None:
-        if not self._skip_stack and data.strip():
-            self._chunks.append(data)
-
-    def handle_entityref(self, name: str) -> None:
-        if not self._skip_stack:
-            self._chunks.append(html.unescape(f"&{name};"))
-
-    def handle_charref(self, name: str) -> None:
-        if not self._skip_stack:
-            self._chunks.append(html.unescape(f"&#{name};"))
-
-    def get_text(self) -> str:
-        raw = " ".join(self._chunks)
-        return re.sub(r"\s+", " ", raw).strip()
-
-
-def html_to_clean_text(raw_html: str) -> str:
-    """Convert raw EDGAR HTML/iXBRL filing into normalized visible whitespace-collapsed prose."""
-    parser = _VisibleTextExtractor()
-    parser.feed(raw_html)
-    parser.close()
-    return parser.get_text()
 
 
 # ---------------------------------------------------------------------------
@@ -362,6 +321,8 @@ def compute_scenario_lattice(
     required_return_eq: float = 0.09,
     required_return_ent: float = 0.08,
     gdp_growth: float = 0.04,
+    ttm_snapshot: dict | None = None,
+    use_ttm: bool = False,
 ) -> dict:
     """Auto-calibrate Bear/Base/Bull 5-year accounting scenario pro-formas vs. current stock price."""
     if not valuation.get("available") or len(annual) < 2:
@@ -373,7 +334,6 @@ def compute_scenario_lattice(
 
     lookback_revs = revs[-min(4, len(revs)):]
     cagr = (lookback_revs[-1] / lookback_revs[0]) ** (1.0 / (len(lookback_revs) - 1)) - 1.0
-    hist_start_g = _clamp(cagr, -0.05, 0.40)
 
     # Normalize trailing OPM & Net Margin when abnormal ETR (<5% or >35%) distorts GAAP earnings
     core_opms: list[float] = []
@@ -396,7 +356,31 @@ def compute_scenario_lattice(
         and ref_rows[-1]["ato"] > 0
     )
 
+    ttm_anchored = bool(
+        use_ttm
+        and ttm_snapshot
+        and ttm_snapshot.get("available")
+        and (ttm_snapshot.get("ttm_revenue") or 0.0) > 0.0
+        and ttm_snapshot.get("ttm_operating_income") is not None
+    )
     latest_sales = revs[-1]
+    effective_cagr = cagr
+    if ttm_anchored:
+        ttm_rev = float(ttm_snapshot["ttm_revenue"])
+        ttm_oi_pretax = float(ttm_snapshot["ttm_operating_income"])
+        pt_fy = annual[-1].get("pretax_income")
+        tax_fy = annual[-1].get("tax_expense")
+        if latest_row.get("abnormal_tax_flag") or not pt_fy or pt_fy <= 0 or tax_fy is None:
+            etr_ttm = 0.21
+        else:
+            etr_ttm = _clamp(tax_fy / pt_fy, 0.10, 0.30)
+        latest_opm = (ttm_oi_pretax * (1.0 - etr_ttm)) / ttm_rev
+        avg_opm = 0.35 * avg_opm + 0.65 * latest_opm
+        latest_sales = ttm_rev
+        if ttm_snapshot.get("latest_q_yoy_rev_growth") is not None:
+            effective_cagr = 0.5 * cagr + 0.5 * float(ttm_snapshot["latest_q_yoy_rev_growth"])
+
+    hist_start_g = _clamp(effective_cagr, -0.05, 0.40)
     shares = valuation["shares_outstanding"]
     price = valuation["price"]
     noa0 = valuation["noa0"]
@@ -430,6 +414,7 @@ def compute_scenario_lattice(
         },
     ]
 
+    basis_suffix = " (TTM-Anchored)" if ttm_anchored else ""
     results: list[dict] = []
     if use_noa_model:
         ato_base = ref_rows[-1]["ato"]
@@ -464,7 +449,7 @@ def compute_scenario_lattice(
             results.append(
                 {
                     "scenario": cfg["name"],
-                    "model_basis": "Enterprise ReOI Lattice",
+                    "model_basis": f"Enterprise ReOI Lattice{basis_suffix}",
                     "yr5_sales": last_sales,
                     "yr5_earnings_or_oi": last_oi,
                     "intrinsic_equity_value": eq_val,
@@ -489,7 +474,11 @@ def compute_scenario_lattice(
             if (latest_row.get("abnormal_tax_flag") and latest_row.get("core_normalized_ni") is not None)
             else latest_row["net_income"]
         )
-        last_nm = (last_ni_eff / latest_row["revenue"]) if latest_row.get("revenue") else avg_nm
+        if ttm_anchored and ttm_snapshot.get("ttm_net_income") is not None:
+            last_nm = float(ttm_snapshot["ttm_net_income"]) / latest_sales
+            avg_nm = 0.35 * avg_nm + 0.65 * last_nm
+        else:
+            last_nm = (last_ni_eff / latest_row["revenue"]) if latest_row.get("revenue") else avg_nm
         div_paid = abs(annual[-1].get("dividends_paid") or 0.0)
         payout = _clamp(div_paid / max(1.0, last_ni_eff), 0.0, 0.8) if last_ni_eff > 0 else 0.0
         for cfg in scenarios_cfg:
@@ -521,7 +510,7 @@ def compute_scenario_lattice(
             results.append(
                 {
                     "scenario": cfg["name"],
-                    "model_basis": "Equity RE Lattice (Negative/Excluded NOA)",
+                    "model_basis": f"Equity RE Lattice (Negative/Excluded NOA){basis_suffix}",
                     "yr5_sales": last_sales,
                     "yr5_earnings_or_oi": last_ni,
                     "intrinsic_equity_value": eq_val,
@@ -541,6 +530,8 @@ def compute_scenario_lattice(
     return {
         "available": True,
         "historical_sales_cagr": cagr,
+        "effective_growth_anchor": effective_cagr,
+        "ttm_anchored": ttm_anchored,
         "core_normalized_anchor_used": core_norm_used,
         "scenarios": results,
         "prob_weighted_per_share": prob_weighted_vps,
@@ -2036,6 +2027,13 @@ def run_xray_analysis(
     skip_peers: bool = False,
     use_alt_data: bool = False,
     alt_data_all: bool = False,
+    diff_10k: bool = False,
+    transcript_path: str | None = None,
+    option_pv_b: float | None = None,
+    option_capex_b: float | None = None,
+    option_years: float = 5.0,
+    option_vol: float = 0.50,
+    option_prob: float = 1.0,
     use_cache: bool = True,
     cache_dir: Path | None = DEFAULT_CACHE_DIR,
 ) -> dict:
@@ -2138,6 +2136,8 @@ def run_xray_analysis(
         required_return_eq=required_return_eq,
         required_return_ent=required_return_ent,
         gdp_growth=gdp_growth,
+        ttm_snapshot=extracted.get("ttm"),
+        use_ttm=use_ttm,
     )
     dechow_res = compute_dechow_f_score(annual, is_financial_sector=metadata["is_financial_sector"])
     prior_end = annual[-2]["period_end"] if len(annual) >= 2 else None
@@ -2196,6 +2196,92 @@ def run_xray_analysis(
         use_cache=use_cache,
         cache_dir=cache_dir,
     )
+    sector_res = compute_sector_diagnostics(
+        metadata,
+        annual,
+        ref_objs,
+        valuation,
+        ttm=extracted.get("ttm"),
+        sec_events=sec_events,
+        alt_data=alt_data_res,
+        modern_em=modern_res,
+    )
+    real_opt_res = compute_real_options_analysis(
+        valuation,
+        annual,
+        scenario_lattice=lattice_res,
+        option_pv_b=option_pv_b,
+        option_capex_b=option_capex_b,
+        option_years=option_years,
+        option_vol=option_vol,
+        option_prob=option_prob,
+    )
+
+    filing_diff_res: dict = {"available": False, "reason": "Skipped (--diff-10k not enabled)."}
+    commentary_res: dict = {"available": False, "reason": "Skipped (--diff-10k not enabled)."}
+    if diff_10k and not skip_10k:
+        filings_2y = sec_events.get("recent_annual_filings") or []
+        if len(filings_2y) >= 2 and filings_2y[0].get("primary_document") and filings_2y[1].get("primary_document"):
+            try:
+                raw_new = fetch_filing_text(
+                    metadata["cik_int"],
+                    filings_2y[0]["accession"],
+                    filings_2y[0]["primary_document"],
+                    use_cache=use_cache,
+                    cache_dir=cache_dir,
+                )
+                raw_old = fetch_filing_text(
+                    metadata["cik_int"],
+                    filings_2y[1]["accession"],
+                    filings_2y[1]["primary_document"],
+                    use_cache=use_cache,
+                    cache_dir=cache_dir,
+                )
+                filing_diff_res = compute_yoy_10k_diff(
+                    html_to_clean_text(raw_new),
+                    html_to_clean_text(raw_old),
+                    latest_meta=filings_2y[0],
+                    prior_meta=filings_2y[1],
+                )
+            except Exception as exc:
+                filing_diff_res = {"available": False, "reason": f"2-year 10-K diff failed: {exc}"}
+        else:
+            filing_diff_res = {"available": False, "reason": "Fewer than 2 annual 10-K/20-F filings in submissions."}
+
+        e8ks = sec_events.get("recent_earnings_8ks") or []
+        exhibits = (
+            fetch_earnings_release_exhibits(
+                metadata["cik_int"],
+                e8ks[0],
+                use_cache=use_cache,
+                cache_dir=cache_dir,
+                max_exhibits=2,
+            )
+            if e8ks
+            else []
+        )
+        core_snapshot = {
+            "reformulated": ref_dicts,
+            "forensic": forensic,
+            "ttm": extracted.get("ttm"),
+            "modern_inv_fg_yoy": (modern_res.get("inventory_mix_skew") or {}).get("finished_goods_yoy"),
+        }
+        try:
+            commentary_res = analyze_management_commentary(exhibits, transcript_path, core_snapshot)
+        except Exception as exc:
+            commentary_res = {"available": False, "reason": f"Commentary analysis failed: {exc}"}
+    elif transcript_path:
+        core_snapshot = {
+            "reformulated": ref_dicts,
+            "forensic": forensic,
+            "ttm": extracted.get("ttm"),
+            "modern_inv_fg_yoy": (modern_res.get("inventory_mix_skew") or {}).get("finished_goods_yoy"),
+        }
+        try:
+            commentary_res = analyze_management_commentary([], transcript_path, core_snapshot)
+        except Exception as exc:
+            commentary_res = {"available": False, "reason": f"Transcript analysis failed: {exc}"}
+
     playbook = compute_short_risk_playbook(
         base_res,
         q_s_res,
@@ -2217,10 +2303,14 @@ def run_xray_analysis(
         "pro": {
             "reserve_and_sustainability": q_s_res,
             "scenario_lattice": lattice_res,
+            "sector_specialization": sector_res,
+            "real_options": real_opt_res,
             "dechow_f_score": dechow_res,
             "benford_analysis": benford_res,
             "modern_earnings_management": modern_res,
             "filing_10k_audit": audit_10k_res,
+            "filing_diff": filing_diff_res,
+            "management_commentary": commentary_res,
             "form4_insiders": form4_res,
             "alt_data": alt_data_res,
             "peer_benchmark": peer_res,
@@ -2638,6 +2728,43 @@ def format_xray_markdown(payload: dict) -> str:
         for df in quant.get("diagnostic_flags", []):
             lines.append(f"  - **Diagnostic Alert**: {df}")
 
+    sec_sp = pro.get("sector_specialization") or {}
+    if sec_sp.get("available"):
+        lines.append(f"\n### Vertical Sector Lens: `{sec_sp['sector_code']}` ({sec_sp['sector_label']})")
+        lines.append(f"- **Primary Lens**: {sec_sp['valuation_lens']}")
+        sm = sec_sp.get("metrics") or {}
+        sc = sec_sp["sector_code"]
+        if sc == "SAAS_CYBER":
+            lines.append(
+                f"- **Metrics (`{sm.get('basis')}`)**: Rev Growth `{_fmt_pct(sm.get('rev_growth'))}` | FCF Margin `{_fmt_pct(sm.get('fcf_margin'))}` | Post-SBC FCF Margin `{_fmt_pct(sm.get('fcf_after_sbc_margin'))}` | **Headline Rule-of-40 `{_fmt_num(sm.get('rule_of_40_fcf'), 1)}` vs True Post-SBC Rule-of-40 `{_fmt_num(sm.get('true_rule_of_40_post_sbc'), 1)}`**"
+            )
+            lines.append(
+                f"- **Software Valuation & Backlog**: `SBC/Rev = {_fmt_pct(sm.get('sbc_pct_rev'))}` | `P/FCF = {_fmt_num(sm.get('p_fcf'), 1)}x` | **`P/(FCF-SBC) = {_fmt_num(sm.get('p_fcf_after_sbc'), 1)}x`** | `Magic Number = {_fmt_num(sm.get('magic_number'), 2)}x` | `GAAP-FCF Gap = {_fmt_money(sm.get('gaap_vs_fcf_gap'))}` | `DefRev Growth = {_fmt_pct(sm.get('def_rev_growth'))}`"
+            )
+        elif sc == "SEMI_AI_HARDWARE":
+            bps_str = f"{sm['gross_margin_vs_median_bps']:+.0f} bps" if sm.get("gross_margin_vs_median_bps") is not None else "N/A"
+            lines.append(
+                f"- **Cycle & Supply Chain**: Gross Margin `{_fmt_pct(sm.get('gross_margin_latest'))}` (5Y Median `{_fmt_pct(sm.get('gross_margin_5y_median'))}`, `{bps_str}`) | Inv/Rev `{_fmt_pct(sm.get('inv_pct_rev'))}` (`DSI = {_fmt_num(sm.get('dsi_latest'), 1)}d`) | FG-vs-Raw Skew `{_fmt_pct(sm.get('fg_minus_raw_skew'))}` | Purchase Oblig/Rev `{_fmt_pct(sm.get('purchase_obligations_pct_rev'))}` | Non-Mkt Eq/Assets `{_fmt_pct(sm.get('nonmarketable_equity_pct_assets'))}`"
+            )
+        elif sc == "BANK_FINANCIAL":
+            lines.append(
+                f"- **Bank Balance Sheet & Capital**: `TCE = {_fmt_money(sm.get('tangible_common_equity'))}` | **`P/TBV = {_fmt_num(sm.get('p_tbv'))}x`** (`P/B = {_fmt_num(sm.get('p_b'))}x`) | **`ROTCE = {_fmt_pct(sm.get('rotce'))}`** (`ROE = {_fmt_pct(sm.get('roe'))}`) | `AOCI/TCE = {_fmt_pct(sm.get('aoci_pct_tce'))}` | `NIM Proxy = {_fmt_pct(sm.get('nim_proxy'), 2)}` | `Credit Prov/NII = {_fmt_pct(sm.get('credit_provision_pct_nii'))}` | `Loans/Deposits = {_fmt_pct(sm.get('loans_to_deposits'))}`"
+            )
+        elif sc == "REIT":
+            lines.append(
+                f"- **REIT Cash Flows & Payout**: `FFO = {_fmt_money(sm.get('ffo'))}` (`{_fmt_ps(sm.get('ffo_per_share'))}/sh`, **`P/FFO = {_fmt_num(sm.get('p_ffo'))}x`**) | `AFFO Proxy = {_fmt_money(sm.get('affo_proxy'))}` (`{_fmt_ps(sm.get('affo_per_share'))}/sh`, `P/AFFO = {_fmt_num(sm.get('p_affo'))}x`) | `Div/FFO = {_fmt_pct(sm.get('dividend_payout_ffo'))}` | `Div/AFFO = {_fmt_pct(sm.get('dividend_payout_affo'))}` | `NetDebt/EBITDA = {_fmt_num(sm.get('net_debt_to_ebitda_proxy'))}x`"
+            )
+        elif sc == "BIOTECH_PHARMA":
+            lines.append(
+                f"- **Runway & Pipeline Liquidity**: Cash & ST Inv `{_fmt_money(sm.get('cash_and_st'))}` | Quarterly OCF Burn `{_fmt_money(sm.get('quarterly_ocf_burn'))}` | **Runway = `{sm.get('cash_runway_status')}`** | `R&D/OpEx = {_fmt_pct(sm.get('rd_pct_opex'))}` | `1Y Share Dilution = {_fmt_pct(sm.get('dilution_1y_pct'))}` | `3Y Shelves = {sm.get('shelf_offerings_3y')}`"
+            )
+        else:
+            lines.append(
+                f"- **Operating Snapshot**: `EV/Sales = {_fmt_num(sm.get('ev_sales'))}x` | `P/FCF = {_fmt_num(sm.get('p_fcf'), 1)}x` | `P/(FCF-SBC) = {_fmt_num(sm.get('p_fcf_after_sbc'), 1)}x` | `5Y GM Range = {_fmt_pct(sm.get('gross_margin_5y_min'))}–{_fmt_pct(sm.get('gross_margin_5y_max'))}` | `RNOA - r_F = {_fmt_pct(sm.get('rnoa_spread_vs_rf'))}`"
+            )
+        for sf in sec_sp.get("sector_flags", []):
+            lines.append(f"  - **Sector Alert**: {sf}")
+
     # 3. Reserve Quality / Sustainability & Scenario Lattice
     lines.append("\n## 3. Reserve Quality, RNOA Sustainability & 5-Year Scenario Lattice")
     if qs.get("available"):
@@ -2663,7 +2790,8 @@ def format_xray_markdown(payload: dict) -> str:
 
     if lat.get("available"):
         anchor_note = " | Core-Normalized OPM/NM Anchor" if lat.get("core_normalized_anchor_used") else ""
-        lines.append(f"\n### 5-Year Accounting Valuation Lattice (Calibrated from Hist. CAGR `{_fmt_pct(lat['historical_sales_cagr'])}`{anchor_note})")
+        ttm_note = " | TTM-Anchored" if lat.get("ttm_anchored") else ""
+        lines.append(f"\n### 5-Year Accounting Valuation Lattice (Calibrated from Hist. CAGR `{_fmt_pct(lat['historical_sales_cagr'])}`{ttm_note}{anchor_note})")
         lines.append("| Scenario | Basis | Yr+5 Sales | Yr+5 NI/OI | Intrinsic Equity | Intrinsic / Sh | Implied Upside/Downside |")
         lines.append("| :--- | :--- | ---: | ---: | ---: | ---: | ---: |")
         for sc in lat["scenarios"]:
@@ -2678,6 +2806,34 @@ def format_xray_markdown(payload: dict) -> str:
         lines.append(
             f"- **Probability-Weighted Lattice (`25% Bear / 50% Base / 25% Bull`)**: **`{_fmt_ps(lat.get('prob_weighted_per_share'))}/sh`** (`{_fmt_pct(lat.get('prob_weighted_upside_pct'))}` vs price; Jensen vs Base gap `{_fmt_ps(lat.get('jensen_vs_base_gap_ps'))}`{skew_str})"
         )
+
+    ro = pro.get("real_options") or {}
+    if ro.get("available") and (ro.get("embedded_option_pct_mktcap", 0.0) >= 0.25 or (ro.get("bs_rnpv_pricer") or {}).get("provided")):
+        lines.append("\n### Embedded Real-Options & Reverse-Engineered Break-Even Hurdles")
+        lines.append(
+            f"- **Core vs. Option Split**: Core Accounting Floor `{_fmt_ps(ro['core_floor_per_share'])}/sh` ({ro['core_floor_basis']}) | **Unrecorded Embedded Option = `{_fmt_money(ro['embedded_option_total_usd'])}` (`{_fmt_ps(ro['embedded_option_per_share'])}/sh`, `{_fmt_pct(ro['embedded_option_pct_mktcap'])}` of MktCap)** -> `{ro['option_regime']}`"
+        )
+        if ro.get("hurdle_matrix"):
+            lines.append("| Horizon | Exit Assumption | Req. Future Equity Value | Req. New Annual NI | Req. New Annual Revenue | vs Current Revenue |")
+            lines.append("| ---: | :--- | ---: | ---: | ---: | ---: |")
+            for hm in ro["hurdle_matrix"]:
+                mult_s = f"{hm['incremental_rev_vs_current']:.2f}x" if hm.get("incremental_rev_vs_current") is not None else "N/A"
+                lines.append(
+                    f"| {hm['horizon_years']}Y | {hm['assumption']} | {_fmt_money(hm['required_future_equity_usd'])} | {_fmt_money(hm['required_incremental_ni_usd'])} | {_fmt_money(hm['required_incremental_rev_usd'])} | {mult_s} |"
+                )
+        bs_p = ro.get("bs_rnpv_pricer") or {}
+        if bs_p.get("provided"):
+            inp = bs_p["inputs"]
+            lines.append(
+                f"- **Black-Scholes / rNPV Boundary (`S_PV={_fmt_money(inp['option_pv_usd'])}`, `K={_fmt_money(inp['option_capex_usd'])}`, `T={inp['horizon_years']:.1f}y`, `σ={inp['volatility']:.0%}`, `p={inp['prob_success']:.0%}`)**: `Gross BS = {_fmt_money(bs_p['gross_bs_value'])}` | `N(d2) Exercise Prob = {_fmt_pct(bs_p.get('n_d2'))}` | `rNPV Option Value = {_fmt_ps(bs_p['option_value_per_share'])}/sh` -> **`SOTP Intrinsic = {_fmt_ps(bs_p['sotp_value_per_share'])}/sh`** (`{_fmt_pct(bs_p.get('sotp_vs_price_pct'))}` vs price)"
+            )
+            if bs_p.get("sensitivity_grid"):
+                vol_cols = list(bs_p["sensitivity_grid"][0]["sotp_per_share_by_vol"].keys())
+                lines.append("| Success Prob `p` | " + " | ".join(f"SOTP @ `{vc}`" for vc in vol_cols) + " |")
+                lines.append("| ---: | " + " | ".join(["---:"] * len(vol_cols)) + " |")
+                for row_s in bs_p["sensitivity_grid"]:
+                    vals_s = " | ".join(_fmt_ps(row_s["sotp_per_share_by_vol"][vc]) for vc in vol_cols)
+                    lines.append(f"| `{row_s['prob_success']:.0%}` | {vals_s} |")
 
     # 4. Institutional Forensic Scores + Benford
     lines.append("\n## 4. Institutional Forensic Scores & Statistical Digit Integrity")
@@ -2836,6 +2992,41 @@ def format_xray_markdown(payload: dict) -> str:
     if cls:
         lines.append(f"- **SEC Comment Letters (`CORRESP`/`UPLOAD`, 36M)**: `{len(cls)}` found — latest `{cls[0]['date']}` (`{cls[0]['form']}`, `{cls[0]['accession']}`).")
 
+    fdiff = pro.get("filing_diff") or {}
+    if fdiff.get("available"):
+        lf = fdiff.get("latest_filing") or {}
+        pf = fdiff.get("prior_filing") or {}
+        lines.append(
+            f"\n### 2-Year Annual Filing Footnote Diff (`{pf.get('filing_date')}` -> `{lf.get('filing_date')}`, `{fdiff.get('sections_matched', 0)}` sections)"
+        )
+        for hl in fdiff.get("diff_highlights", []):
+            lines.append(f"- {hl}")
+        for sd in (fdiff.get("high_churn_sections") or [])[:4]:
+            if not sd.get("added_clauses") and not sd.get("removed_clauses"):
+                continue
+            lines.append(f"- **{sd['label']}** (`Churn {sd['churn_ratio']:.1%}`):")
+            if sd.get("added_numeric_tokens") or sd.get("removed_numeric_tokens"):
+                lines.append(
+                    f"  - Numeric Shifts: `+[{', '.join(sd['added_numeric_tokens'][:5])}]` | `-[{', '.join(sd['removed_numeric_tokens'][:5])}]`"
+                )
+            for s in sd.get("added_clauses", [])[:2]:
+                lines.append(f"  - `[+ ADDED]` {s}")
+            for s in sd.get("removed_clauses", [])[:2]:
+                lines.append(f"  - `[- DROPPED]` {s}")
+
+    comm = pro.get("management_commentary") or {}
+    if comm.get("available"):
+        lines.append("\n### 8-K Item 2.02 Earnings Release & Transcript Cross-Check")
+        lines.append(f"- **Sources**: {'; '.join(comm.get('sources') or [])}")
+        for rc in comm.get("reality_cross_checks", []):
+            lines.append(f"- **Reality Cross-Check**: {rc}")
+        for s in comm.get("non_gaap_excerpts", [])[:3]:
+            lines.append(f"  - `[Non-GAAP / Add-Back]` {s}")
+        for s in comm.get("guidance_excerpts", [])[:3]:
+            lines.append(f"  - `[Guidance / Demand]` {s}")
+        for s in comm.get("qa_excerpts", [])[:3]:
+            lines.append(f"  - `[Q&A Cue]` {s}")
+
     # 7. Form 4 Insiders & Real Public Alt-Data Signals
     lines.append("\n## 7. Form 4 Insiders & Public Alt-Data Verification")
     if f4.get("skipped"):
@@ -2987,6 +3178,18 @@ def main() -> int:
     parser.add_argument("--no-quote", action="store_true", help="Skip live Yahoo Finance quote fetch (SEC EDGAR only)")
     parser.add_argument("--skip-10k", action="store_true")
     parser.add_argument("--skip-form4", action="store_true")
+    parser.add_argument("--diff-10k", action="store_true", help="Enable 2-year 10-K footnote diff and 8-K 2.02 earnings release cross-check")
+    parser.add_argument("--transcript", default=None, help="Optional path to local earnings-call transcript (.txt/.md)")
+    parser.add_argument("--option-pv-b", type=float, default=None, help="Real-option scenario PV ($B) for Black-Scholes / rNPV boundary pricer")
+    parser.add_argument("--option-capex-b", type=float, default=None, help="Real-option exercise CapEx/R&D strike ($B; defaults to 25%% of PV)")
+    parser.add_argument("--option-years", type=float, default=5.0, help="Real-option horizon T in years (default 5.0)")
+    parser.add_argument("--option-vol", type=float, default=0.50, help="Real-option annualized volatility sigma (default 0.50)")
+    parser.add_argument("--option-prob", type=float, default=1.0, help="Real-option rNPV success probability in [0,1] (default 1.0)")
+    parser.add_argument("--dossier", action="store_true", help="Emit bounded Forensic Interrogation Dossier for frontier AI models (implies --diff-10k)")
+    parser.add_argument("--dossier-out", default=None, help="File path (single ticker) or directory (watchlist --interrogate-top) to save dossier(s)")
+    parser.add_argument("--interrogate-top", type=int, default=0, help="In --watchlist mode, build deep 2Y 10-K Interrogation Dossiers for Top N flagged tickers")
+    parser.add_argument("--llm-audit", action="store_true", help="Opt-in unattended interrogation via OpenAI-compatible API (requires OPENAI_API_KEY)")
+    parser.add_argument("--llm-model", default=None, help="OpenAI-compatible model ID for --llm-audit (default env EDGAR_XRAY_LLM_MODEL or gpt-6.3-astra)")
     parser.add_argument("--format", choices=["markdown", "json"], default="markdown")
     parser.add_argument("--no-cache", action="store_true")
     args = parser.parse_args()
@@ -3011,16 +3214,63 @@ def main() -> int:
             use_cache=not args.no_cache,
             cache_dir=DEFAULT_CACHE_DIR,
         )
+        top_dossiers: list[dict] = []
+        if args.interrogate_top > 0:
+            ranked_valid = [r for r in wl_res["rows"] if "error" not in r][: args.interrogate_top]
+            out_dir = Path(args.dossier_out).expanduser() if args.dossier_out else None
+            if out_dir:
+                out_dir.mkdir(parents=True, exist_ok=True)
+            for r in ranked_valid:
+                tk_top = r["ticker"]
+                deep_payload = run_xray_analysis(
+                    ticker=tk_top,
+                    mode=args.mode,
+                    required_return_eq=args.required_return,
+                    required_return_ent=args.enterprise_return,
+                    gdp_growth=args.gdp_growth,
+                    risk_free_rate=args.risk_free_rate,
+                    max_loss_bps=args.max_loss_bps,
+                    use_ttm=args.use_ttm,
+                    skip_quote=args.no_quote,
+                    skip_10k=args.skip_10k,
+                    skip_form4=args.skip_form4,
+                    skip_peers=True,
+                    use_alt_data=args.alt_data or args.alt_data_all,
+                    alt_data_all=args.alt_data_all,
+                    diff_10k=True,
+                    use_cache=not args.no_cache,
+                    cache_dir=DEFAULT_CACHE_DIR,
+                )
+                d_md = build_interrogation_dossier(
+                    deep_payload,
+                    deep_payload["pro"].get("filing_diff"),
+                    deep_payload["pro"].get("management_commentary"),
+                )
+                if out_dir:
+                    (out_dir / f"{tk_top}_dossier.md").write_text(d_md, encoding="utf-8")
+                entry = {"ticker": tk_top, "priority_score": r["priority_score"], "dossier_markdown": d_md}
+                if args.llm_audit:
+                    entry["llm_audit"] = run_openai_compatible_audit(d_md, model=args.llm_model)
+                top_dossiers.append(entry)
+            wl_res["top_interrogations"] = top_dossiers
+
         if args.format == "json":
             print(json.dumps(wl_res, indent=2))
         else:
             print(format_watchlist_markdown(wl_res))
+            for td in top_dossiers:
+                print("\n---\n")
+                print(td["dossier_markdown"])
+                if td.get("llm_audit"):
+                    print(f"\n### Frontier Model Audit (`{td['llm_audit']['model']}`)\n")
+                    print(td["llm_audit"]["analysis_markdown"])
         return 0
 
     target = args.cik if args.cik else args.ticker
     if not target:
         parser.error("Provide a TICKER, --cik CIK, or --watchlist T1,T2,...")
 
+    enable_diff = bool(args.diff_10k or args.dossier or args.llm_audit)
     payload = run_xray_analysis(
         ticker=target,
         mode=args.mode,
@@ -3039,11 +3289,41 @@ def main() -> int:
         skip_form4=args.skip_form4,
         use_alt_data=args.alt_data or args.alt_data_all,
         alt_data_all=args.alt_data_all,
+        diff_10k=enable_diff,
+        transcript_path=args.transcript,
+        option_pv_b=args.option_pv_b,
+        option_capex_b=args.option_capex_b,
+        option_years=args.option_years,
+        option_vol=args.option_vol,
+        option_prob=args.option_prob,
         use_cache=not args.no_cache,
         cache_dir=DEFAULT_CACHE_DIR,
     )
+    dossier_md = None
+    audit_res = None
+    if args.dossier or args.llm_audit or args.dossier_out:
+        dossier_md = build_interrogation_dossier(
+            payload,
+            payload["pro"].get("filing_diff"),
+            payload["pro"].get("management_commentary"),
+        )
+        if args.dossier_out:
+            out_p = Path(args.dossier_out).expanduser()
+            out_p.parent.mkdir(parents=True, exist_ok=True)
+            out_p.write_text(dossier_md, encoding="utf-8")
+        payload["interrogation_dossier"] = dossier_md
+    if args.llm_audit and dossier_md is not None:
+        audit_res = run_openai_compatible_audit(dossier_md, model=args.llm_model)
+        payload["llm_audit"] = audit_res
+
     if args.format == "json":
         print(json.dumps(payload, indent=2))
+    elif args.llm_audit and audit_res is not None:
+        print(dossier_md)
+        print(f"\n---\n\n# Frontier Model Interrogation (`{audit_res['model']}`)\n")
+        print(audit_res["analysis_markdown"])
+    elif args.dossier and dossier_md is not None:
+        print(dossier_md)
     else:
         print(format_xray_markdown(payload))
     return 0

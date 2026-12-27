@@ -1,6 +1,6 @@
 # edgar-xray — The Investor's First Exam
 
-**Zero-dependency SEC EDGAR financial X-ray, valuation reverse-engineering, institutional quantitative diagnostics, forensic accounting screener, and real public Alt-Data engine for US equities.**
+**Zero-dependency SEC EDGAR financial X-ray, valuation reverse-engineering, 5-sector specialization, embedded real-option break-even hurdles, 2-year 10-K footnote diffing, and Frontier-Model Interrogation Dossier engine for US equities.**
 
 Treat `edgar-xray` as **The Investor's First Exam** — a deterministic pre-flight checkup on any US public company before putting capital at risk. Running in Python 3.10+ using only the standard library (`$0/month`, zero API keys required), it bypasses LLM PDF guesswork by pulling raw audited `10-K` / `20-F` / `10-Q` XBRL data, `8-K` governance filings, `Form 4` / `Form 144` insider records, `SC 13D/13G` ownership filings, and SIC-routed public Alt-Data APIs to output reproducible, identity-verified equity diligence reports.
 
@@ -15,10 +15,13 @@ Treat `edgar-xray` as **The Investor's First Exam** — a deterministic pre-flig
    - **Statistical Models**: Beneish M-Score, Montier C-Score (0–6), Altman Z / Z'' (with subscription-software SIC guardrails), Dechow F-Score, Multi-Reserve `Q-Score` (R&D + Advertising + LIFO dipping), Quantitative `0.00–1.00` `S-Score`, multi-year non-operating earnings noise & revenue-expense matching correlation, and Benford's Law First-Digit XBRL Audit (`Chi2 df=8` `p-value`).
    - **Modern Manipulation Signals**: Implied Gross PP&E useful-life extension, bad-debt allowance reserve release, DTA valuation-allowance cookie-jar release, finished-goods vs. raw-material inventory skew, ASC 606 contract-cost & software capitalization creep, non-marketable ecosystem circularity & off-balance purchase obligations, Q4 hockey-stick revenue shifts, workforce contraction divergence, and structural hypergrowth/M&A false-positive filtering.
    - **Live 10-K / 8-K / Form 4 Parser**: Auditor & PCAOB ID verification, boilerplate-filtered footnote extraction, off-balance complexity acronym counts (`VIE`, `SPE`, `RVG`, `reverse factoring`, `ABCP`, `CDO-squared`), corporate-action squeeze-trap clauses, `NT 10-K/Q` / `8-K 4.01/4.02` excerpts, targeted `8-K 5.02` CFO/CAO resignation verification, and 12M Form 4 cluster-selling analytics.
-5. **Real, Entity-Disambiguated Zero-Key Alt-Data (`--alt-data`)**:
+5. **Vertical Sector Specialization (`sector_models.py`)**: Automatic SIC routing across **SaaS / Cyber** (Headline vs. True Post-SBC Rule-of-40, `P/(FCF-SBC)`, Magic Number, GAAP-vs-FCF gap), **Semis / AI Hardware** (Peak-cycle Gross Margin vs. 5Y median, Finished-Goods vs. Raw-Material skew, Purchase Obligations), **Banks** (`P/TBV`, `ROTCE`, `AOCI/TCE`, NIM proxy, Loans/Deposits; checked after REIT `SIC 6798`), **REITs** (`FFO`, `AFFO` proxy, `Div/FFO`, Net Debt/EBITDA), and **Biotech** (Cash Burn Runway in quarters, 1Y Dilution %, Shelf/Trial gates).
+6. **Unrecorded Real-Options & Break-Even Hurdles (`real_options.py`)**: Decomposes market price into Core Accounting Floor + Embedded Option (`$B` and `% MktCap`), reverse-engineers exact 5/7/10-year incremental Revenue & Net Income break-even hurdles (`--use-ttm` also unlocks TTM-anchored 5-year Scenario Lattices), and includes a parameterized Black-Scholes / rNPV boundary pricer (`--option-pv-b`).
+7. **Two-Stage 10-K Footnote Diff & Frontier Interrogation (`filing_diff.py`, `interrogation.py`)**: Slices 8 high-risk 10-K sections across 2 consecutive years (`--diff-10k`) to surface churn %, newly added clauses (`+`), quietly dropped/softened disclosures (`-`), numeric shifts, and `8-K Item 2.02 Exhibit 99.1` vs. XBRL reality cross-checks (plus optional `--transcript`). Bundles everything into a token-budgeted **Forensic Interrogation Dossier** (`--dossier` or `--watchlist ... --interrogate-top N`) for GPT-6.3 Astra, Claude, or Gemini — or runs unattended via `--llm-audit`.
+8. **Real, Entity-Disambiguated Zero-Key Alt-Data (`--alt-data`)**:
    - **CIK-Exact (zero extra requests)**: `Form 144` restricted-stock pre-sale acceleration, `SC 13D/13G` activist filings, IPO 180-day lockup expiry tracker, and 20d `ADTV`.
    - **SIC-Routed Public APIs** (with strict entity verification and explicit skipping on generic-word collisions): USASpending.gov federal contract obligations, Wikimedia corporate pageview YoY momentum, Hacker News 90d developer mindshare, CFPB financial consumer complaint surges (covering banks `SIC 6000–6999`), ClinicalTrials.gov recruiting counts & OpenFDA recalls (biotech/medtech `SIC 283x/384x`), and live 10Y Treasury Yield (`^TNX`).
-6. **Multi-Ticker Watchlist & Squeeze-Correlation Control (`--watchlist`)**: Ranks up to 50 tickers on forensic/governance alerts alongside `Silent XBRL Restatements`, `Gov/144` spikes, `Risk-Parity` weights, `Mob Regime` guardrails, and a 6-month daily return **Pairwise Correlation Matrix** to spot hidden correlated short-squeeze exposure.
+9. **Multi-Ticker Watchlist & Squeeze-Correlation Control (`--watchlist`)**: Ranks up to 50 tickers on forensic/governance alerts alongside `Silent XBRL Restatements`, `Gov/144` spikes, `Risk-Parity` weights, `Mob Regime` guardrails, 6-month daily return correlation matrices, and Top-N auto-interrogation (`--interrogate-top N`).
 
 ---
 
@@ -41,10 +44,15 @@ python3 skills/edgar-xray/scripts/xray_engine.py AVGO --alt-data
 python3 skills/edgar-xray/scripts/xray_engine.py PANW
 python3 skills/edgar-xray/scripts/xray_engine.py JPM --alt-data --skip-10k --skip-form4
 
-# 3. Multi-Ticker Watchlist Ranking, Risk-Parity Weights & 6M Correlation Matrix
-python3 skills/edgar-xray/scripts/xray_engine.py --watchlist NVDA,AVGO,PANW,SMCI,DUOL
+# 3. Two-Year 10-K Footnote Diff + TTM Scenario Lattice + Real-Options SOTP
+python3 skills/edgar-xray/scripts/xray_engine.py PANW --diff-10k --alt-data
+python3 skills/edgar-xray/scripts/xray_engine.py NVDA --use-ttm --skip-form4
+python3 skills/edgar-xray/scripts/xray_engine.py TSLA --option-pv-b 900 --option-capex-b 150 --option-years 6 --option-vol 0.55 --option-prob 0.35
 
-# 4. Explicit SEC CIK (for delisted issuers) or Strict Offline SEC-Only Mode (--no-quote)
+# 4. Two-Stage Screening -> Frontier-Model Interrogation Dossier (Zero-Key or --llm-audit)
+python3 skills/edgar-xray/scripts/xray_engine.py --watchlist NVDA,AVGO,PANW,SMCI,DUOL --interrogate-top 1
+
+# 5. Explicit SEC CIK (for delisted issuers) or Strict Offline SEC-Only Mode (--no-quote)
 python3 skills/edgar-xray/scripts/value_engine.py DELISTED --cik 0001618921 --no-quote
 python3 skills/edgar-xray/scripts/xray_engine.py PLTR --price 185.00 --format json
 ```

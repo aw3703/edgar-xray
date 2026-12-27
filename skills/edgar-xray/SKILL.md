@@ -11,7 +11,7 @@ description: >-
 
 # EDGAR X-Ray — The Investor's First Exam (US Equity Diligence)
 
-Deterministic, zero-dependency Python 3.10+ equity diligence workflow over live SEC EDGAR XBRL statements, raw `10-K`/`8-K`/`Form 4`/`Form 144` filings, institutional quantitative diagnostics (including Piotroski 0–9 F-Score, Quick/Current ratios, DOL/DFL, Refinancing Cliff, Net Shareholder Yield, 6M Max Drawdown & 95% CVaR), market liquidity/volatility feeds, and SIC-routed public Alt-Data APIs.
+Deterministic, zero-dependency Python 3.10+ equity diligence workflow over live SEC EDGAR XBRL statements, raw `10-K`/`8-K`/`Form 4`/`Form 144` filings, 2-year 10-K footnote diffs, `8-K Item 2.02` earnings releases, 5 vertical sector specialization models, real-option break-even hurdles, institutional quantitative diagnostics (Piotroski 0–9 F-Score, Quick/Current ratios, DOL/DFL, Refinancing Cliff, Net Shareholder Yield, 6M Max Drawdown & 95% CVaR), and SIC-routed public Alt-Data APIs.
 
 ## Strict Compliance, Zero-MNPI & Verification Rules
 
@@ -42,17 +42,21 @@ Useful flags:
 python3 <skill_dir>/scripts/xray_engine.py TICKER --mode both --alt-data
 ```
 Additional flags:
+- `--use-ttm`: anchor `E_1` AND 5-year Scenario Lattice pro-formas on latest `10-Q` Trailing Twelve Months performance.
+- `--diff-10k`: slice 8 high-risk 10-K/20-F sections across 2 consecutive fiscal years (`--transcript PATH` also compares local earnings-call notes) + fetch `8-K Item 2.02 Exhibit 99.1`.
+- `--option-pv-b FLOAT` / `--option-capex-b FLOAT` / `--option-years 5.0` / `--option-vol 0.50` / `--option-prob 1.0`: parameterize unrecorded Black-Scholes / rNPV real-option boundaries alongside automatic break-even revenue/NI hurdles.
+- `--dossier` / `--dossier-out PATH`: build a bounded Forensic Interrogation Dossier (automatically enabling `--diff-10k`) grounded in [interrogation-protocol.md](./references/interrogation-protocol.md) for your host AI model (`--llm-audit` runs unattended via OpenAI-compatible `OPENAI_API_KEY`).
 - `--mode both|long|short`: tailor diligence output.
 - `--peers T1,T2,T3`: override automatic industry peer basket.
 - `--alt-data`: enable zero-key SIC-routed public Alt-Data (`USASpending.gov`, Wikimedia pageviews, HN Algolia, `CFPB`, `ClinicalTrials`/`OpenFDA`, live `^TNX` 10Y Treasury yield) alongside CIK-exact `Form 144` / `SC 13D/13G` / IPO 180-day lockup checks. Use `--alt-data-all` to run all connectors regardless of SIC.
 - `--max-loss-bps 100`: mark-to-market loss budget for 2-sigma volatility short sizing (default `100` bps = `1.0%` NAV).
 - `--skip-10k` / `--skip-form4` / `--format json`.
 
-### 3. Multi-Ticker Watchlist & Squeeze-Correlation Screen
+### 3. Multi-Ticker Watchlist, Squeeze-Correlation & Two-Stage Interrogation
 ```bash
-python3 <skill_dir>/scripts/xray_engine.py --watchlist NVDA,AVGO,PANW,SMCI,DUOL
+python3 <skill_dir>/scripts/xray_engine.py --watchlist NVDA,AVGO,PANW,SMCI,DUOL --interrogate-top 1
 ```
-Ranks up to 50 tickers by active forensic/governance alerts (including `Silent XBRL Restatements` and `Form 144 / 8-K / NT` counts), computes `ADTV` liquidity, `Risk-Parity` inverse-vol weights, and flags correlated short-squeeze exposure (`rho >= 0.65`) over 6-month daily returns. Add `--deep-watchlist` to include full `10-K` and `Form 4` scans across every ticker.
+Ranks up to 50 tickers by active forensic/governance alerts (including `Silent XBRL Restatements` and `Form 144 / 8-K / NT` counts), computes `ADTV` liquidity, `Risk-Parity` inverse-vol weights, flags correlated short-squeeze exposure (`rho >= 0.65`) over 6-month daily returns, and automatically builds deep 2-year 10-K Interrogation Dossiers for the Top `N` priority tickers. Add `--deep-watchlist` to include full `10-K` and `Form 4` scans across every ticker.
 
 ### 4. Delivering Institutional Memos
 - For Long Value / Compounder evaluation, structure the memo using [long-value-memo-template.md](./references/long-value-memo-template.md) (including the Behavioral Pre-Mortem Checklist).

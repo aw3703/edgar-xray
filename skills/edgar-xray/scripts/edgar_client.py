@@ -8,6 +8,7 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 import sys
 import time
 import urllib.error
@@ -460,6 +461,7 @@ FLOW_CONCEPT_TAGS: dict[str, list[tuple[str, str]]] = {
         ("us-gaap", "InterestExpenseDebt"),
         ("us-gaap", "InterestExpenseNonoperating"),
         ("us-gaap", "InterestAndDebtExpense"),
+        ("us-gaap", "InterestExpenseOperating"),
     ],
     "interest_income": [
         ("us-gaap", "InvestmentIncomeInterest"),
@@ -544,6 +546,24 @@ FLOW_CONCEPT_TAGS: dict[str, list[tuple[str, str]]] = {
         ("us-gaap", "CapitalizedComputerSoftwareAmortization"),
     ],
     "allowance_provision": [("us-gaap", "ProvisionForDoubtfulAccounts")],
+    "net_interest_income": [
+        ("us-gaap", "InterestIncomeExpenseNet"),
+        ("us-gaap", "InterestIncomeExpenseAfterProvisionForLoanLoss"),
+    ],
+    "credit_loss_provision": [
+        ("us-gaap", "ProvisionForLoanLossesExpensed"),
+        ("us-gaap", "ProvisionForLoanLeaseAndOtherLosses"),
+        ("us-gaap", "ProvisionForCreditLosses"),
+    ],
+    "real_estate_da": [
+        ("us-gaap", "RealEstateDepreciationAndAmortization"),
+        ("us-gaap", "DepreciationDepletionAndAmortization"),
+        ("us-gaap", "DepreciationAndAmortization"),
+    ],
+    "gain_on_real_estate_sale": [
+        ("us-gaap", "GainsLossesOnSalesOfInvestmentRealEstate"),
+        ("us-gaap", "GainLossOnSaleOfProperties"),
+    ],
     "shares_diluted": [("us-gaap", "WeightedAverageNumberOfDilutedSharesOutstanding")],
     "shares_basic": [("us-gaap", "WeightedAverageNumberOfSharesOutstandingBasic")],
 }
@@ -626,6 +646,25 @@ INSTANT_CONCEPT_TAGS: dict[str, list[tuple[str, str]]] = {
         ("us-gaap", "PurchaseObligation"),
     ],
     "rpo": [("us-gaap", "RevenueRemainingPerformanceObligation")],
+    "loans_net": [
+        ("us-gaap", "LoansAndLeasesReceivableNetReportedAmount"),
+        ("us-gaap", "FinancingReceivableExcludingAccruedInterestAfterAllowanceForCreditLoss"),
+        ("us-gaap", "LoansReceivableHeldForSaleNetNotPartOfDisposalGroup"),
+    ],
+    "deposits": [
+        ("us-gaap", "Deposits"),
+        ("us-gaap", "DepositsDomestic"),
+    ],
+    "reit_notes_payable": [
+        ("us-gaap", "NotesPayable"),
+        ("us-gaap", "SeniorNotes"),
+        ("us-gaap", "UnsecuredDebt"),
+    ],
+    "reit_loans_payable": [("us-gaap", "LoansPayable")],
+    "reit_secured_debt": [
+        ("us-gaap", "SecuredDebt"),
+        ("us-gaap", "MortgagesPayable"),
+    ],
     "goodwill": [("us-gaap", "Goodwill")],
     "intangibles": [
         ("us-gaap", "IntangibleAssetsNetExcludingGoodwill"),
@@ -1464,6 +1503,9 @@ def extract_sec_events(submissions: dict, lookback_days: int = 1095) -> dict:
     shelf_offerings: list[dict] = []
     comment_letters: list[dict] = []
     latest_annual_filing: dict | None = None
+    recent_annual_filings: list[dict] = []
+    _recent_annual_dates: list[date] = []
+    recent_earnings_8ks: list[dict] = []
     has_seasoned_history = False
     s1_dates: list[date] = []
     b4_dates: list[date] = []
@@ -1488,6 +1530,18 @@ def extract_sec_events(submissions: dict, lookback_days: int = 1095) -> dict:
                     "accession": acc,
                     "primary_document": doc,
                 }
+            if len(recent_annual_filings) < 2 and all(
+                abs((dt - prev_dt).days) >= 180 for prev_dt in _recent_annual_dates
+            ):
+                recent_annual_filings.append(
+                    {
+                        "form": f_upper,
+                        "filing_date": fdate,
+                        "accession": acc,
+                        "primary_document": doc,
+                    }
+                )
+                _recent_annual_dates.append(dt)
         if f_upper in {"S-1", "S-1/A", "F-1", "F-1/A"} and 0 <= (today - dt).days <= 365:
             s1_dates.append(dt)
         elif f_upper == "424B4" and 0 <= (today - dt).days <= 240:
@@ -1537,6 +1591,16 @@ def extract_sec_events(submissions: dict, lookback_days: int = 1095) -> dict:
                 }
             )
         elif f_upper == "8-K":
+            if "2.02" in item_tokens and len(recent_earnings_8ks) < 2:
+                recent_earnings_8ks.append(
+                    {
+                        "form": f_upper,
+                        "filing_date": fdate,
+                        "accession": acc,
+                        "primary_document": doc,
+                        "items": item_str,
+                    }
+                )
             for code, desc in [
                 ("4.01", "Auditor change or resignation (Item 4.01)"),
                 ("4.02", "Non-reliance on prior financial statements / restatement (Item 4.02)"),
@@ -1597,6 +1661,8 @@ def extract_sec_events(submissions: dict, lookback_days: int = 1095) -> dict:
         "shelf_offerings_recent": shelf_offerings[:6],
         "comment_letters_3y": comment_letters[:10],
         "latest_annual_filing": latest_annual_filing,
+        "recent_annual_filings": recent_annual_filings,
+        "recent_earnings_8ks": recent_earnings_8ks,
         "ipo_lockup": ipo_lockup,
         "ownership_alt_events": ownership_alt_events,
     }
@@ -1621,6 +1687,94 @@ def fetch_filing_text(
         is_sec=True,
     )
     return raw.decode("utf-8", errors="ignore")
+
+
+def fetch_filing_index(
+    cik_int: int,
+    accession: str,
+    use_cache: bool = True,
+    cache_dir: Path | None = DEFAULT_CACHE_DIR,
+) -> list[dict]:
+    """Fetch SEC EDGAR filing directory index.json items for an accession number."""
+    acc_nodash = accession.replace("-", "")
+    url = f"https://www.sec.gov/Archives/edgar/data/{cik_int}/{acc_nodash}/index.json"
+    data = _http_get_json(
+        url,
+        headers={"User-Agent": get_sec_user_agent(), "Accept-Encoding": "identity"},
+        cache_dir=cache_dir,
+        ttl_seconds=86400 * 7,
+        use_cache=use_cache,
+        is_sec=True,
+    )
+    return (data.get("directory") or {}).get("item") or []
+
+
+def fetch_earnings_release_exhibits(
+    cik_int: int,
+    filing_meta: dict,
+    use_cache: bool = True,
+    cache_dir: Path | None = DEFAULT_CACHE_DIR,
+    max_exhibits: int = 2,
+) -> list[dict]:
+    """Fetch Exhibit 99.x / earnings release HTML documents from an 8-K Item 2.02 filing safely."""
+    acc = filing_meta.get("accession")
+    if not acc:
+        return []
+    try:
+        items = fetch_filing_index(cik_int, acc, use_cache=use_cache, cache_dir=cache_dir)
+    except Exception:
+        return []
+
+    primary_doc = str(filing_meta.get("primary_document") or "").split("/")[-1].lower()
+    ex99_pat = re.compile(r"(?:ex|exhibit|er)?[-_.]?99[-_.]?[12]", re.IGNORECASE)
+    release_pat = re.compile(r"press|earnings|release|q[1-4]", re.IGNORECASE)
+    r_report_pat = re.compile(r"^r\d+\.htm", re.IGNORECASE)
+
+    prioritized: list[tuple[int, int, str]] = []
+    for item in items:
+        name = str(item.get("name") or "")
+        low = name.lower()
+        if not low.endswith((".htm", ".html", ".txt")):
+            continue
+        if low == primary_doc or "index" in low or r_report_pat.match(low):
+            continue
+        if any(skip in low for skip in ("financial_report", "metalinks", "filingsummary", "header")):
+            continue
+        try:
+            size_val = int(str(item.get("size") or "0") or "0")
+        except ValueError:
+            size_val = 0
+        if size_val > 5_000_000:
+            continue
+        if ex99_pat.search(low):
+            rank = 0
+        elif release_pat.search(low):
+            rank = 1
+        elif low.endswith((".htm", ".html")):
+            rank = 2
+        else:
+            rank = 3
+        prioritized.append((rank, -size_val, name))
+
+    prioritized.sort()
+    selected = prioritized[:max_exhibits]
+    out: list[dict] = []
+    for _rank, _neg_size, fname in selected:
+        try:
+            raw_html = fetch_filing_text(
+                cik_int, acc, fname, use_cache=use_cache, cache_dir=cache_dir
+            )
+            out.append(
+                {
+                    "filename": fname,
+                    "filing_date": filing_meta.get("filing_date"),
+                    "accession": acc,
+                    "raw_html": raw_html,
+                }
+            )
+        except Exception:
+            continue
+    return out
 
 
 def fetch_recent_form4_transactions(

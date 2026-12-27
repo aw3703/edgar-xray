@@ -40,7 +40,7 @@ Useful flags:
 
 ### 2. Full Institutional X-Ray + Real Public Alt-Data (`xray_engine.py`)
 ```bash
-python3 <skill_dir>/scripts/xray_engine.py TICKER --mode both --alt-data
+python3 <skill_dir>/scripts/xray_engine.py TICKER --alt-data
 ```
 Additional flags:
 - `--use-ttm`: anchor `E_1` AND 5-year Scenario Lattice pro-formas on latest `10-Q` Trailing Twelve Months performance.
@@ -48,7 +48,6 @@ Additional flags:
 - `--proxy-audit` / `--as-of YYYY-MM-DD`: audit `DEF 14A` independently (`share pledging status`, `Summary Compensation Table CEO total/YoY/equity%`, `Pay-for-Non-Performance Divergence`, `dual-class`/`staggered`/`tax-gross-up`, `Non-GAAP bonus`, `Say-on-Pay`, `CEO Pay Ratio`, `Item 404 RPT`), or run full historical backtests at any past cutoff date (`pit_validator.py` automates zero-lookahead validation + optional forward return calibration).
 - `--option-pv-b FLOAT` / `--option-capex-b FLOAT` / `--option-years 5.0` / `--option-vol 0.50` / `--option-prob 1.0`: parameterize unrecorded Black-Scholes / rNPV real-option boundaries alongside automatic break-even revenue/NI hurdles.
 - `--dossier` / `--blind-mode` / `--dossier-out PATH`: build a bounded Forensic Interrogation Dossier tagged with Atomic Provenance IDs (`[E#]`, `[D#]`, `[M#]`, automatically enabling `--diff-10k`) grounded in [interrogation-protocol.md](./references/interrogation-protocol.md). Pass `--blind-mode` to redact ticker, company name, CIK, and insider names to eliminate model memorization bias (`--llm-audit` runs unattended via OpenAI-compatible `OPENAI_API_KEY` and unmasks results post-audit).
-- `--mode both|long|short`: tailor diligence output.
 - `--peers T1,T2,T3`: override automatic industry peer basket.
 - `--alt-data`: enable zero-key SIC-routed public Alt-Data (`USASpending.gov`, Wikimedia pageviews, HN Algolia, `CFPB`, `ClinicalTrials`/`OpenFDA`, live `^TNX` 10Y Treasury yield) alongside CIK-exact `Form 144` / `SC 13D/13G` / IPO 180-day lockup checks. Use `--alt-data-all` to run all connectors regardless of SIC.
 - `--max-loss-bps 100`: mark-to-market loss budget for 2-sigma volatility short sizing (default `100` bps = `1.0%` NAV).

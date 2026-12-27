@@ -698,7 +698,7 @@ def run_openai_compatible_audit(
         headers={
             "Content-Type": "application/json",
             "Authorization": f"Bearer {resolved_key}",
-            "User-Agent": "EdgarXRay/2.5",
+            "User-Agent": "EdgarXRay/3.5",
         },
         method="POST",
     )

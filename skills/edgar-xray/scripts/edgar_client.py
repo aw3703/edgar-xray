@@ -17,7 +17,7 @@ import urllib.request
 import xml.etree.ElementTree as ET
 
 
-DEFAULT_USER_AGENT = "EdgarXRay/1.0 (contact@edgar-xray.local)"
+DEFAULT_USER_AGENT = "EdgarXRay/3.5 (contact@edgar-xray.local)"
 DEFAULT_CACHE_DIR = Path.home() / ".cache" / "edgar-xray"
 
 ANNUAL_FORMS = {"10-K", "10-K/A", "20-F", "20-F/A"}
@@ -1172,12 +1172,12 @@ def _determine_locked_monetary_unit(facts_root: dict) -> tuple[str, bool]:
     alt_counts: dict[str, int] = {}
     alt_tag_end_counts: dict[str, int] = {}
     core_checks = [
-        (FLOW_CONCEPT_TAGS["revenue"], True),
-        (FLOW_CONCEPT_TAGS["net_income"], True),
-        (INSTANT_CONCEPT_TAGS["total_assets"], False),
-        (INSTANT_CONCEPT_TAGS["equity"], False),
+        FLOW_CONCEPT_TAGS["revenue"],
+        FLOW_CONCEPT_TAGS["net_income"],
+        INSTANT_CONCEPT_TAGS["total_assets"],
+        INSTANT_CONCEPT_TAGS["equity"],
     ]
-    for tags, is_flow in core_checks:
+    for tags in core_checks:
         for tax, tag in tags:
             tag_obj = facts_root.get(tax, {}).get(tag)
             if not tag_obj:

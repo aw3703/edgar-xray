@@ -5,7 +5,6 @@ from __future__ import annotations
 from dataclasses import asdict
 from datetime import date, timedelta
 import json
-import math
 import sys
 import tempfile
 import unittest
@@ -305,7 +304,6 @@ class TestV2Modules(unittest.TestCase):
         yr = _make_yr(2025, rev=1000.0, ni=100.0)
         refs = [asdict(r) for r in value_engine.reformulate_statements([yr])]
         payload = {
-            "mode": "both",
             "core": {
                 "metadata": {"ticker": "SMCI", "name": "Super Micro", "cik10": "0001375365", "sic": "3571", "sic_description": "Electronic Computers"},
                 "valuation": {"available": True, "price": 50.0, "market_cap": 5000.0, "p_e": 20.0, "v_no_growth_per_share": 30.0, "speculation_weight_pct": 0.4, "g_implied": 0.05},

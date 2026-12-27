@@ -1,4 +1,4 @@
-"""Unit tests for open-source accounting-value-screener engine."""
+"""Unit tests for EDGAR X-Ray core valuation & quantitative diagnostics engine."""
 
 from __future__ import annotations
 

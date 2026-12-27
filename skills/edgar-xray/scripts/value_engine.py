@@ -1940,7 +1940,6 @@ def format_markdown_report(res: dict) -> str:
             f"- **No-Growth Return `r_E(0%)`**: `{_fmt_pct(val['no_growth_return_r0'], 2)}` (vs. ~5.50% IG Corp Bond Yield) | **Growth Sensitivity Slope `(1 - B/P)`**: `{_fmt_num(val['slope_equity_1_minus_bp'], 3)}`"
         )
         lines.append("| Long-Term RE Growth `g` | `-2.0%` | `0.0% (No-Growth)` | `2.0%` | `4.0% (GDP)` | `6.0%` |")
-        selected_g = {-0.02, 0.0, 0.02, 0.04, 0.06}
         curve_map = {round(pt["g"], 4): pt for pt in val["r_curve"]}
         r_eq_cells = [
             _fmt_pct(curve_map[g]["r_E"], 2) if g in curve_map else "N/A"

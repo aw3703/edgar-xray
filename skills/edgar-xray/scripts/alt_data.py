@@ -112,7 +112,7 @@ def _alt_http_json(
         if cache_file.exists() and (time.time() - cache_file.stat().st_mtime) <= ttl_seconds:
             return json.loads(cache_file.read_bytes().decode("utf-8"))
 
-    hdr = {"User-Agent": "EdgarXRay/1.0 (https://github.com/aw3703/edgar-xray)"}
+    hdr = {"User-Agent": "EdgarXRay/3.5 (https://github.com/aw3703/edgar-xray)"}
     if headers:
         hdr.update(headers)
     req = urllib.request.Request(url, data=data, headers=hdr)
@@ -465,7 +465,6 @@ def fetch_wikipedia_attention(
 
 def fetch_hn_developer_mindshare(
     legal_name: str,
-    ticker: str,
     sic_int: int | None,
     force_all: bool = False,
     use_cache: bool = True,
@@ -784,7 +783,7 @@ def collect_public_alt_data(
             legal_name, ticker, use_cache=use_cache, cache_dir=cache_dir
         )
         signals["hn_mindshare"] = fetch_hn_developer_mindshare(
-            legal_name, ticker, sic_int, force_all=force_all, use_cache=use_cache, cache_dir=cache_dir
+            legal_name, sic_int, force_all=force_all, use_cache=use_cache, cache_dir=cache_dir
         )
         signals["cfpb_complaints"] = fetch_cfpb_complaints(
             legal_name, sic_int, force_all=force_all, use_cache=use_cache, cache_dir=cache_dir

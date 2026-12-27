@@ -73,7 +73,7 @@ class TestAltData(unittest.TestCase):
         self.assertFalse(w_bad["available"])
 
         # Generic single-word Apple Inc. skipped cleanly on HN Algolia
-        hn_apple = alt_data.fetch_hn_developer_mindshare("Apple Inc.", "AAPL", 3571, use_cache=False)
+        hn_apple = alt_data.fetch_hn_developer_mindshare("Apple Inc.", 3571, use_cache=False)
         self.assertFalse(hn_apple["available"])
         self.assertTrue(hn_apple["skipped_ambiguous"])
 
@@ -83,7 +83,7 @@ class TestAltData(unittest.TestCase):
             "_alt_http_json",
             side_effect=[{"nbHits": 15, "hits": [{"title": "Snowflake update", "created_at": "2026-11-01"}]}, {"nbHits": 40, "hits": []}],
         ):
-            hn_snow = alt_data.fetch_hn_developer_mindshare("SNOWFLAKE INC.", "SNOW", 7372, use_cache=False)
+            hn_snow = alt_data.fetch_hn_developer_mindshare("SNOWFLAKE INC.", 7372, use_cache=False)
         self.assertTrue(hn_snow["available"])
         self.assertAlmostEqual(hn_snow["delta_pct"], -0.625, places=4)
         self.assertTrue(hn_snow["flag"])

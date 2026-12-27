@@ -1037,7 +1037,7 @@ def _extract_china_pcts(sent: str) -> list[float]:
     return vals
 
 
-def analyze_concentration_exposure(latest_text: str, prior_text: str | None = None) -> dict:
+def analyze_concentration_exposure(latest_text: str) -> dict:
     """Extract disclosed single-customer / AR concentration and China / Taiwan geopolitical revenue/supply exposure."""
     if not latest_text:
         return {"available": False, "reason": "Empty 10-K text."}

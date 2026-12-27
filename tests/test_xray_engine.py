@@ -12,7 +12,7 @@ SCRIPTS_DIR = Path(__file__).resolve().parents[1] / "skills" / "edgar-xray" / "s
 sys.path.insert(0, str(SCRIPTS_DIR))
 
 import value_engine  # noqa: E402
-import xray_engine as pro_engine  # noqa: E402
+import xray_engine  # noqa: E402
 
 
 def _yr(
@@ -77,7 +77,7 @@ def _yr(
     }
 
 
-class TestProEngine(unittest.TestCase):
+class TestXrayEngine(unittest.TestCase):
     def test_q_score_reserve_release_and_s_score(self) -> None:
         # Company builds R&D then slashes R&D sharply in FY5 to pump margins -> negative Q-Score reserve release
         annual = [
@@ -87,7 +87,7 @@ class TestProEngine(unittest.TestCase):
             _yr(2025, 1300, 260, rd=60, sga=160, opinc=320, ar=180, inv=90, cash=150, ppe=450, ta=1300, eq=1020, debt=250),
         ]
         ref_dicts = [asdict(r) for r in value_engine.reformulate_statements(annual)]
-        qs = pro_engine.compute_reserve_and_sustainability(annual, ref_dicts)
+        qs = xray_engine.compute_reserve_and_sustainability(annual, ref_dicts)
         self.assertTrue(qs["available"])
         # RD/NOA plummeted from ~77% range to ~35% -> strongly negative Q-Score
         self.assertLess(qs["q_score_analysis"]["q_score_delta"], -0.015)
@@ -103,7 +103,7 @@ class TestProEngine(unittest.TestCase):
         ref_pos = [asdict(r) for r in value_engine.reformulate_statements(annual_pos)]
         ref_objs_pos = value_engine.reformulate_statements(annual_pos)
         val_pos = value_engine.compute_valuation_anchor(annual_pos[-1], ref_objs_pos[-1], {"val": 100.0, "source": "t"}, price=50.0)
-        lat_pos = pro_engine.compute_scenario_lattice(annual_pos, ref_pos, val_pos)
+        lat_pos = xray_engine.compute_scenario_lattice(annual_pos, ref_pos, val_pos)
         self.assertEqual(len(lat_pos["scenarios"]), 3)
         self.assertEqual(lat_pos["scenarios"][0]["model_basis"], "Enterprise ReOI Lattice")
         self.assertLess(lat_pos["scenarios"][0]["intrinsic_per_share"], lat_pos["scenarios"][2]["intrinsic_per_share"])
@@ -116,7 +116,7 @@ class TestProEngine(unittest.TestCase):
         ref_neg = [asdict(r) for r in value_engine.reformulate_statements(annual_neg)]
         ref_objs_neg = value_engine.reformulate_statements(annual_neg)
         val_neg = value_engine.compute_valuation_anchor(annual_neg[-1], ref_objs_neg[-1], {"val": 100.0, "source": "t"}, price=50.0)
-        lat_neg = pro_engine.compute_scenario_lattice(annual_neg, ref_neg, val_neg)
+        lat_neg = xray_engine.compute_scenario_lattice(annual_neg, ref_neg, val_neg)
         self.assertEqual(lat_neg["scenarios"][0]["model_basis"], "Equity RE Lattice (Negative/Excluded NOA)")
         self.assertLess(lat_neg["scenarios"][0]["intrinsic_per_share"], lat_neg["scenarios"][2]["intrinsic_per_share"])
 
@@ -125,7 +125,7 @@ class TestProEngine(unittest.TestCase):
         # Huge AR bloat, inventory bloat, soft assets >90%, equity issuance -> high F-Score
         yr2 = _yr(2025, 1500, 80, rd=50, sga=200, opinc=120, ar=450, inv=300, cash=50, ppe=50, ta=1600, eq=800, debt=400)
         yr2["equity_issuance"] = 200_000_000.0
-        f_res = pro_engine.compute_dechow_f_score([yr1, yr2])
+        f_res = xray_engine.compute_dechow_f_score([yr1, yr2])
         self.assertTrue(f_res["available"])
         self.assertGreater(f_res["f_score"], 1.85)
 
@@ -149,8 +149,8 @@ class TestProEngine(unittest.TestCase):
                 "units": {"USD": [{"form": "10-K", "end": "2025-12-31", "val": d * 100000.0 + j * 1000}]}
             }
 
-        res_ok = pro_engine.compute_benford_analysis({"facts": {"us-gaap": benford_tags}}, "2025-12-31")
-        res_bad = pro_engine.compute_benford_analysis({"facts": {"us-gaap": skew_tags}}, "2025-12-31")
+        res_ok = xray_engine.compute_benford_analysis({"facts": {"us-gaap": benford_tags}}, "2025-12-31")
+        res_bad = xray_engine.compute_benford_analysis({"facts": {"us-gaap": skew_tags}}, "2025-12-31")
         self.assertTrue(res_ok["available"])
         self.assertLess(res_ok["latest_fy"]["mad"], 0.012)
         self.assertTrue(res_bad["available"])
@@ -166,10 +166,10 @@ class TestProEngine(unittest.TestCase):
         <p>Note 14: We identified a material weakness in internal control over financial reporting related to related-party transactions with affiliates.</p>
         </body></html>
         """
-        clean = pro_engine.html_to_clean_text(raw_html)
+        clean = xray_engine.html_to_clean_text(raw_html)
         self.assertNotIn("var secret", clean)
         self.assertNotIn("hidden ixbrl", clean)
-        audit = pro_engine.scan_10k_text_for_flags(clean, market_cap=2_000_000_000)
+        audit = xray_engine.scan_10k_text_for_flags(clean, market_cap=2_000_000_000)
         self.assertTrue(audit["is_big_6_auditor"])
         self.assertIn("PricewaterhouseCoopers", audit["auditor"])
         cats = {h["category"] for h in audit["phrase_hits"]}
@@ -186,8 +186,8 @@ class TestProEngine(unittest.TestCase):
             "forensic": {"available": False},
             "sec_events": {"high_risk_events": [], "shelf_offerings_count_3y": 0},
         }
-        playbook = pro_engine.compute_short_risk_playbook(
-            mock_base, {"available": False}, {"available": False}, {"available": False}, {"available": False}, {}, {}, {"available": False}, max_loss_bps=100.0
+        playbook = xray_engine.compute_short_risk_playbook(
+            mock_base, {"available": False}, {"available": False}, {"available": False}, {}, {}, {"available": False}, max_loss_bps=100.0
         )
         sz = playbook["volatility_sizing"]
         self.assertAlmostEqual(sz["two_sigma_upside_move"], 0.51, places=4)
@@ -197,7 +197,7 @@ class TestProEngine(unittest.TestCase):
         # Pure cash buildup: NI=300 stays 100% in cash, all other non-cash lines constant -> RSST_acc == 0.0
         yr1 = _yr(2024, 1000, 200, rd=80, sga=120, opinc=250, ar=100, inv=50, cash=200, ppe=150, ta=600, eq=400, debt=0)
         yr2 = _yr(2025, 1000, 300, rd=80, sga=120, opinc=350, ar=100, inv=50, cash=500, ppe=150, ta=900, eq=700, debt=0)
-        f_res = pro_engine.compute_dechow_f_score([yr1, yr2])
+        f_res = xray_engine.compute_dechow_f_score([yr1, yr2])
         self.assertTrue(f_res["available"])
         self.assertAlmostEqual(f_res["components"]["rsst_acc"], 0.0, places=6)
 
@@ -205,20 +205,20 @@ class TestProEngine(unittest.TestCase):
         yr_a = _yr(2024, 800, 100, rd=150, sga=150, opinc=100, ar=50, inv=0, cash=900, ppe=20, ta=1000, eq=930, debt=0)
         yr_b = _yr(2025, 1000, 150, rd=180, sga=170, opinc=140, ar=60, inv=0, cash=850, ppe=40, ta=1150, eq=1080, debt=0)
         refs = [asdict(r) for r in value_engine.reformulate_statements([yr_a, yr_b])]
-        qs = pro_engine.compute_reserve_and_sustainability([yr_a, yr_b], refs)
+        qs = xray_engine.compute_reserve_and_sustainability([yr_a, yr_b], refs)
         self.assertIn("Total_Assets", qs["q_score_analysis"]["denominator_basis"])
         self.assertLess(abs(qs["q_score_analysis"]["q_score_delta"]), 0.25)
 
     def test_benford_chi2_pvalue_and_10k_boilerplate_filter(self) -> None:
-        self.assertAlmostEqual(pro_engine.chi2_df8_pvalue(15.5073), 0.05, places=3)
-        self.assertGreater(pro_engine.chi2_df8_pvalue(12.78), 0.10)
+        self.assertAlmostEqual(xray_engine.chi2_df8_pvalue(15.5073), 0.05, places=3)
+        self.assertGreater(xray_engine.chi2_df8_pvalue(12.78), 0.10)
 
         # Small sample (N=40) nonconformity must NOT claim Statistically Significant Nonconformity
         small_skew = {
             f"Tag{j}": {"units": {"USD": [{"form": "10-K", "end": "2025-12-31", "val": 900000.0 + j * 100}]}}
             for j in range(1, 41)
         }
-        res_small = pro_engine.compute_benford_analysis({"facts": {"us-gaap": small_skew}}, "2025-12-31")
+        res_small = xray_engine.compute_benford_analysis({"facts": {"us-gaap": small_skew}}, "2025-12-31")
         self.assertFalse(res_small["latest_fy"]["statistically_significant_nonconformity"])
 
         # Large sample (N=120) heavy skew must claim Statistically Significant Nonconformity
@@ -226,7 +226,7 @@ class TestProEngine(unittest.TestCase):
             f"Big{j}": {"units": {"USD": [{"form": "10-K", "end": "2025-12-31", "val": 900000.0 + j * 100}]}}
             for j in range(1, 121)
         }
-        res_big = pro_engine.compute_benford_analysis({"facts": {"us-gaap": big_skew}}, "2025-12-31")
+        res_big = xray_engine.compute_benford_analysis({"facts": {"us-gaap": big_skew}}, "2025-12-31")
         self.assertTrue(res_big["latest_fy"]["statistically_significant_nonconformity"])
         self.assertLess(res_big["latest_fy"]["p_value"], 0.05)
 
@@ -237,7 +237,7 @@ class TestProEngine(unittest.TestCase):
             "The Company does not currently have any Level 3 assets or liabilities. "
             "Item 9A Controls: We identified a material weakness in our internal control over revenue cutoff during FY2025."
         )
-        scan = pro_engine.scan_10k_text_for_flags(text, market_cap=2_000_000_000)
+        scan = xray_engine.scan_10k_text_for_flags(text, market_cap=2_000_000_000)
         self.assertEqual(scan["filtered_boilerplate_count"], 3)
         self.assertEqual(len(scan["phrase_hits"]), 1)
         self.assertEqual(scan["phrase_hits"][0]["category"], "material_weakness")
@@ -259,9 +259,9 @@ class TestProEngine(unittest.TestCase):
             "investment_gains": 40.0, "purchase_obligations": 300.0, "pretax_income": 160.0,
         })
         refs = [asdict(r) for r in value_engine.reformulate_statements([yr1, yr2])]
-        dechow = pro_engine.compute_dechow_f_score([yr1, yr2])
+        dechow = xray_engine.compute_dechow_f_score([yr1, yr2])
         q4_s = {"available": True, "prior_fy": {"fiscal_year": 2024, "q4_share": 0.25}, "latest_fy": {"fiscal_year": 2025, "q4_share": 0.31}, "q4_share_delta": 0.06, "hockey_stick_flag": True}
-        mod = pro_engine.compute_modern_earnings_management([yr1, yr2], refs, {"available": False}, dechow, q4_seasonality=q4_s)
+        mod = xray_engine.compute_modern_earnings_management([yr1, yr2], refs, {"available": False}, dechow, q4_seasonality=q4_s)
         self.assertTrue(mod["available"])
         self.assertTrue(mod["depreciation_life_extension"]["flag"])
         self.assertTrue(mod["bad_debt_reserve_dipping"]["flag"])
@@ -283,7 +283,7 @@ class TestProEngine(unittest.TestCase):
             + "Identification of material weaknesses in our internal controls, even if quickly remediated, may cause investors to lose confidence. "
             + "Report of Independent Registered Public Accounting Firm To the Shareholders: We have audited... (PCAOB ID: 42)."
         )
-        scan_ey = pro_engine.scan_10k_text_for_flags(text_ey, market_cap=200_000_000_000)
+        scan_ey = xray_engine.scan_10k_text_for_flags(text_ey, market_cap=200_000_000_000)
         self.assertTrue(scan_ey["is_big_6_auditor"])
         self.assertIn("Ernst & Young", scan_ey["auditor"])
         self.assertEqual(len(scan_ey["phrase_hits"]), 0)
@@ -294,7 +294,7 @@ class TestProEngine(unittest.TestCase):
             + spacer
             + "Report of Independent Registered Public Accounting Firm (PCAOB ID 1424) Shanghai China."
         )
-        scan_pwc = pro_engine.scan_10k_text_for_flags(text_pwc, market_cap=200_000_000_000)
+        scan_pwc = xray_engine.scan_10k_text_for_flags(text_pwc, market_cap=200_000_000_000)
         self.assertTrue(scan_pwc["is_big_6_auditor"])
         self.assertIn("PricewaterhouseCoopers", scan_pwc["auditor"])
 
@@ -305,8 +305,8 @@ class TestProEngine(unittest.TestCase):
         yr2 = _yr(2026, 11480, 307, rd=2550, sga=4830, opinc=500, ar=3600, inv=180, cash=3200, ppe=400, ta=50000, eq=27490, debt=400, def_rev=14750)
         yr2["goodwill"] = 22_010.0
         refs = [asdict(r) for r in value_engine.reformulate_statements([yr1, yr2])]
-        dechow = pro_engine.compute_dechow_f_score([yr1, yr2])
-        mod = pro_engine.compute_modern_earnings_management([yr1, yr2], refs, {"available": False}, dechow)
+        dechow = xray_engine.compute_dechow_f_score([yr1, yr2])
+        mod = xray_engine.compute_modern_earnings_management([yr1, yr2], refs, {"available": False}, dechow)
         drivers = " | ".join(mod["statistical_false_positive_context"]["structural_drivers"])
         self.assertIn("Major M&A / purchase-accounting jump", drivers)
 
@@ -318,7 +318,7 @@ class TestProEngine(unittest.TestCase):
             "sec_events": {"high_risk_events": [], "shelf_offerings_count_3y": 0},
             "reformulated": refs,
         }
-        pb = pro_engine.compute_short_risk_playbook(mock_base, {"available": False}, {"available": False}, dechow, {"available": False}, {}, {}, {"available": False})
+        pb = xray_engine.compute_short_risk_playbook(mock_base, {"available": False}, {"available": False}, dechow, {}, {}, {"available": False})
         var_joined = " | ".join(pb["zero_mnpi_var_playbook"])
         self.assertIn("USASpending.gov", var_joined)
         self.assertNotIn("ImportYeti", var_joined)
@@ -329,7 +329,7 @@ class TestProEngine(unittest.TestCase):
             "Level 3 inputs are unobservable inputs under the fair value hierarchy under the guidance on fair value measurements. "
             "Guarantees with a Special Purpose Entity: In October 2026, we entered into an arrangement with an SPE deemed to be a VIE."
         )
-        scan = pro_engine.scan_10k_text_for_flags(txt_avgo, market_cap=1_900_000_000_000)
+        scan = xray_engine.scan_10k_text_for_flags(txt_avgo, market_cap=1_900_000_000_000)
         cats = {h["category"] for h in scan["phrase_hits"]}
         self.assertIn("vie_spe", cats)
         self.assertNotIn("related_party", cats)
@@ -347,7 +347,7 @@ class TestProEngine(unittest.TestCase):
         annual[1].update({"advertising_expense": 90.0, "lifo_reserve": 50.0})
         annual[2].update({"advertising_expense": 110.0, "lifo_reserve": 30.0})
         refs = [asdict(r) for r in value_engine.reformulate_statements(annual)]
-        qs = pro_engine.compute_reserve_and_sustainability(annual, refs, sloan_accruals=-0.02)
+        qs = xray_engine.compute_reserve_and_sustainability(annual, refs, sloan_accruals=-0.02)
         qa = qs["q_score_analysis"]
         sa = qs["s_score_analysis"]
         self.assertEqual(qa["components_included"], ["R&D", "Advertising", "LIFO"])
@@ -361,7 +361,7 @@ class TestProEngine(unittest.TestCase):
             _yr(2025, 1400, 210, rd=160, sga=240, opinc=280, ar=100, inv=65, cash=220, ppe=320, ta=1050, eq=710, debt=50),
         ]
         refs_hp = [asdict(r) for r in value_engine.reformulate_statements(annual_hp)]
-        qs_hp = pro_engine.compute_reserve_and_sustainability(annual_hp, refs_hp, sloan_accruals=-0.04)
+        qs_hp = xray_engine.compute_reserve_and_sustainability(annual_hp, refs_hp, sloan_accruals=-0.04)
         self.assertGreaterEqual(qs_hp["s_score_analysis"]["s_score_numeric"], 0.65)
         self.assertEqual(qs_hp["s_score_analysis"]["sustainability_regime"], "Strong / High RNOA Persistence")
 
@@ -371,7 +371,7 @@ class TestProEngine(unittest.TestCase):
             "We also maintain a supply chain financing reverse factoring program, ABCP conduit, and CDO-squared tranches. "
             "Notice: shares issued via non-transferable preferred stock dividend to common are not eligible for electronic transfer through DTC."
         )
-        scan = pro_engine.scan_10k_text_for_flags(txt_complex, market_cap=5_000_000_000)
+        scan = xray_engine.scan_10k_text_for_flags(txt_complex, market_cap=5_000_000_000)
         self.assertGreater(scan["complexity_acronyms"]["counts"]["rvg"], 0)
         self.assertGreater(scan["complexity_acronyms"]["counts"]["supply_chain_finance"], 0)
         self.assertGreaterEqual(scan["complexity_acronyms"]["counts"]["structured_credit"], 2)
@@ -379,8 +379,8 @@ class TestProEngine(unittest.TestCase):
 
         txt_exit = "On November 12, 2026, Jane Doe notified the Board that she will resign as Chief Financial Officer effective December 1."
         txt_comp = "On November 12, 2026, the Compensation Committee approved the annual RSU grant and base salary for the Chief Financial Officer."
-        exits_hit = pro_engine.parse_8k_502_cfo_departure(txt_exit)
-        exits_comp = pro_engine.parse_8k_502_cfo_departure(txt_comp)
+        exits_hit = xray_engine.parse_8k_502_cfo_departure(txt_exit)
+        exits_comp = xray_engine.parse_8k_502_cfo_departure(txt_comp)
         self.assertEqual(len(exits_hit), 1)
         self.assertEqual(len(exits_comp), 0)
 
@@ -390,8 +390,8 @@ class TestProEngine(unittest.TestCase):
         yr2 = _yr(2025, 1150, -60, rd=110, sga=210, opinc=-50, ar=120, inv=55, cash=180, ppe=100, ta=620, eq=380, debt=50)
         yr2.update({"employee_count": 850.0, "equity_issuance": 50_000_000.0, "debt_issuance": 0.0, "ocf": -20.0, "capex": 25.0})
         refs = [asdict(r) for r in value_engine.reformulate_statements([yr1, yr2])]
-        dechow = pro_engine.compute_dechow_f_score([yr1, yr2])
-        mod = pro_engine.compute_modern_earnings_management([yr1, yr2], refs, {"available": False}, dechow)
+        dechow = xray_engine.compute_dechow_f_score([yr1, yr2])
+        mod = xray_engine.compute_modern_earnings_management([yr1, yr2], refs, {"available": False}, dechow)
         wff = mod["workforce_and_financing"]
         self.assertTrue(wff["headcount_drop_flag"])
         self.assertTrue(wff["equity_only_issuance_flag"])
@@ -401,12 +401,12 @@ class TestProEngine(unittest.TestCase):
         series_a = {d: (0.01 * ((i % 5) - 2)) for i, d in enumerate(dates)}
         series_b = {d: (0.02 * ((i % 5) - 2)) for i, d in enumerate(dates)}  # r == 1.0 with A
         series_c = {d: (0.015 if i % 2 == 0 else -0.015) for i, d in enumerate(dates)}  # orthogonal to A/B
-        corr = pro_engine.compute_correlation_matrix({"A": series_a, "B": series_b, "C": series_c}, min_overlap=20)
+        corr = xray_engine.compute_correlation_matrix({"A": series_a, "B": series_b, "C": series_c}, min_overlap=20)
         self.assertAlmostEqual(corr["matrix"]["A"]["B"], 1.0, places=5)
         self.assertEqual(len(corr["high_corr_pairs"]), 1)
         self.assertEqual(corr["high_corr_pairs"][0]["pair"], ["A", "B"])
 
-        rp = pro_engine.compute_risk_parity_weights({"A": 0.20, "B": 0.40})
+        rp = xray_engine.compute_risk_parity_weights({"A": 0.20, "B": 0.40})
         self.assertAlmostEqual(rp["A"], 0.6667, places=3)
         self.assertAlmostEqual(rp["B"], 0.3333, places=3)
         self.assertAlmostEqual(rp["A"] + rp["B"], 1.0, places=4)
@@ -420,7 +420,7 @@ class TestProEngine(unittest.TestCase):
         ref_objs = value_engine.reformulate_statements(annual_pos)
         ref_dicts = [asdict(r) for r in ref_objs]
         val = value_engine.compute_valuation_anchor(annual_pos[-1], ref_objs[-1], {"val": 100.0, "source": "t"}, price=22.0)
-        lat = pro_engine.compute_scenario_lattice(annual_pos, ref_dicts, val)
+        lat = xray_engine.compute_scenario_lattice(annual_pos, ref_dicts, val)
         bear = lat["scenarios"][0]["intrinsic_per_share"]
         base = lat["scenarios"][1]["intrinsic_per_share"]
         bull = lat["scenarios"][2]["intrinsic_per_share"]

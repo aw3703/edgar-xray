@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import sys
 import unittest
 from pathlib import Path
@@ -392,7 +391,7 @@ class TestWorkforceOverbuildingDiscretionaryInsidersAndPersistence(unittest.Test
         self.assertIn("Stock-Based Compensation", comm["nongaap_persistence"]["persistent_categories"])
         self.assertTrue(any("Persistent Non-GAAP Exclusion Alert" in c for c in comm["reality_cross_checks"]))
 
-        def _fake_xray(ticker: str, **kwargs) -> dict:
+        def _fake_xray(ticker: str, **_kwargs) -> dict:
             if ticker == "ILLIQ":
                 adtv, mod_cnt = 1_500_000.0, 2  # ~324 bps $10M impact
             else:

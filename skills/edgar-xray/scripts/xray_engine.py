@@ -35,7 +35,6 @@ from edgar_client import (  # noqa: E402
     fetch_submissions,
     filter_company_facts_as_of,
     filter_submissions_as_of,
-    lookup_cik,
     resolve_entity,
 )
 from filing_diff import (  # noqa: E402
@@ -48,7 +47,6 @@ from filing_diff import (  # noqa: E402
     html_to_clean_text,
 )
 from interrogation import (  # noqa: E402
-    build_interrogation_dossier,
     build_interrogation_dossier_with_map,
     run_openai_compatible_audit,
     unmask_blind_text,
@@ -1344,7 +1342,6 @@ def compute_short_risk_playbook(
     q_s_res: dict,
     lattice_res: dict,
     dechow_res: dict,
-    benford_res: dict,
     audit_10k_res: dict,
     form4_res: dict,
     peer_res: dict,
@@ -2119,7 +2116,6 @@ def compute_attention_insider_signal(
 
 def run_xray_analysis(
     ticker: str,
-    mode: str = "both",
     peers_arg: str | None = None,
     price_override: float | None = None,
     required_return_eq: float = 0.09,
@@ -2416,7 +2412,7 @@ def run_xray_analysis(
                 disclosure_q_res = analyze_disclosure_quality_and_governance(
                     clean_new, clean_old, xbrl_tag_count=xbrl_tag_count
                 )
-                concentration_res = analyze_concentration_exposure(clean_new, clean_old)
+                concentration_res = analyze_concentration_exposure(clean_new)
                 ex21_new = fetch_exhibit_21(
                     metadata["cik_int"], filings_2y[0], use_cache=use_cache, cache_dir=cache_dir
                 )
@@ -2444,7 +2440,7 @@ def run_xray_analysis(
                 disclosure_q_res = analyze_disclosure_quality_and_governance(
                     clean_new, None, xbrl_tag_count=xbrl_tag_count
                 )
-                concentration_res = analyze_concentration_exposure(clean_new, None)
+                concentration_res = analyze_concentration_exposure(clean_new)
                 ex21_new = fetch_exhibit_21(
                     metadata["cik_int"], filings_2y[0], use_cache=use_cache, cache_dir=cache_dir
                 )
@@ -2540,7 +2536,6 @@ def run_xray_analysis(
         q_s_res,
         lattice_res,
         dechow_res,
-        benford_res,
         audit_10k_res,
         form4_res,
         peer_res,
@@ -2551,7 +2546,6 @@ def run_xray_analysis(
     )
 
     return {
-        "mode": mode,
         "core": base_res,
         "pro": {
             "reserve_and_sustainability": q_s_res,
@@ -2862,7 +2856,7 @@ def format_xray_markdown(payload: dict) -> str:
     lines.append(f"# EDGAR X-Ray Equity Diligence Report: {m['name']} ({m['ticker']})")
     as_of_hdr = f" | **As-Of (Point-in-Time)**: `{core['as_of_date']}`" if core.get("as_of_date") else ""
     lines.append(
-        f"- **CIK**: `{m['cik10']}` | **SIC**: `{m['sic'] or 'N/A'}` ({m['sic_description'] or 'N/A'}) | **Mode**: `{payload['mode']}`{as_of_hdr}"
+        f"- **CIK**: `{m['cik10']}` | **SIC**: `{m['sic'] or 'N/A'}` ({m['sic_description'] or 'N/A'}){as_of_hdr}"
     )
     if core.get("currency_warning"):
         lines.append(f"> **CURRENCY / ADR WARNING**: {core['currency_warning']}")
@@ -3533,10 +3527,6 @@ def format_xray_markdown(payload: dict) -> str:
     return "\n".join(lines)
 
 
-run_pro_analysis = run_xray_analysis
-format_pro_markdown = format_xray_markdown
-
-
 def main() -> int:
     parser = argparse.ArgumentParser(description="EDGAR X-Ray Institutional US Equity Diligence & Portfolio Engine")
     parser.add_argument("ticker", nargs="?", default=None, help="US ticker symbol or CIK")
@@ -3544,7 +3534,6 @@ def main() -> int:
     parser.add_argument("--watchlist", default=None, help="Comma-separated basket of tickers (up to 50) for anomaly + correlation screen")
     parser.add_argument("--watchlist-file", default=None, help="Path to newline/comma-separated watchlist tickers")
     parser.add_argument("--deep-watchlist", action="store_true", help="Include 10-K text & Form 4 XML scans in watchlist mode")
-    parser.add_argument("--mode", choices=["both", "long", "short"], default="both")
     parser.add_argument("--peers", default=None, help="Comma-separated peer tickers")
     parser.add_argument("--alt-data", action="store_true", help="Enable zero-key SIC-routed public Alt-Data APIs")
     parser.add_argument("--alt-data-all", action="store_true", help="Enable all public Alt-Data connectors regardless of SIC")
@@ -3612,7 +3601,6 @@ def main() -> int:
                 tk_top = r["ticker"]
                 deep_payload = run_xray_analysis(
                     ticker=tk_top,
-                    mode=args.mode,
                     required_return_eq=args.required_return,
                     required_return_ent=args.enterprise_return,
                     gdp_growth=args.gdp_growth,
@@ -3668,7 +3656,6 @@ def main() -> int:
     enable_diff = bool(args.diff_10k or args.dossier or args.llm_audit)
     payload = run_xray_analysis(
         ticker=target,
-        mode=args.mode,
         peers_arg=args.peers,
         price_override=args.price,
         required_return_eq=args.required_return,

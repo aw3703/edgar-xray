@@ -217,7 +217,6 @@ class TestMarkdownSafetyAndBlindRedaction(unittest.TestCase):
             "quarterly_trajectory": {"available": False},
         }
         payload = {
-            "mode": "both",
             "core": core,
             "pro": {
                 "reserve_and_sustainability": {"available": False},

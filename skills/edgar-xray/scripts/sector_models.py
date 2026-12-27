@@ -384,7 +384,6 @@ def _analyze_reit(
 
 def _analyze_biotech_pharma(
     annual: list[dict],
-    valuation: dict,
     ttm: dict | None,
     sec_events: dict | None,
     alt_data: dict | None,
@@ -515,7 +514,7 @@ def compute_sector_diagnostics(
     elif sector == "REIT":
         res = _analyze_reit(annual, ref_rows, valuation)
     elif sector == "BIOTECH_PHARMA":
-        res = _analyze_biotech_pharma(annual, valuation, ttm, sec_events, alt_data)
+        res = _analyze_biotech_pharma(annual, ttm, sec_events, alt_data)
     else:
         res = _analyze_general_corporate(annual, ref_rows, valuation)
 

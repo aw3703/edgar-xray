@@ -1,74 +1,36 @@
-# edgar-xray — The Investor's First Exam
+# edgar-xray
 
-**Zero-dependency SEC EDGAR financial X-ray, valuation reverse-engineering, 5-sector specialization, embedded real-option break-even hurdles, 2-year 10-K footnote diffing, and Frontier-Model Interrogation Dossier engine for US equities.**
+**Zero-dependency SEC EDGAR financial X-ray, implied-growth reverse-engineering, 10-K/20-F footnote diffing, and forensic accounting CLI + Agent Skill for US equities.**
 
-Treat `edgar-xray` as **The Investor's First Exam** — a deterministic pre-flight checkup on any US public company before putting capital at risk. Running in Python 3.10+ using only the standard library (`$0/month`, zero API keys required), it bypasses LLM PDF guesswork by pulling raw audited `10-K` / `20-F` / `10-Q` XBRL data, `8-K` governance filings, `Form 4` / `Form 144` insider records, `SC 13D/13G` ownership filings, and SIC-routed public Alt-Data APIs to output reproducible, identity-verified equity diligence reports.
-
----
-
-## Why `edgar-xray` Instead of Raw Prompts or Generic MCP Wrappers
-
-1. **Exact Accounting Identities Before Valuation**: Forces operating-vs-financing balance sheet (`NOA = CSE + NFO`, `OA - OL = NOA`) and income statement (`OI = NI + NFE`) identities to reconcile to `$0.00`, tracks Operating Liability Leverage (`OLLEV`), quantifies **Negative-NOA float value (`-r_F · NOA`)** when suppliers/deferred revenue fund operations, strips financing engineering (levered vs. enterprise `P/B` and `P/E` with exact `1/NBC` thresholds, debt-funded buyback & SBC-dilution absorption alerts), reports **Off-Balance-Sheet Intangible Capital (`Knowledge Capital` + `Organization Capital`, `B_int`, `P/B_int`, `RNOA_int`)** separately without disturbing GAAP `Identity Audit = $0.00`, classifies FCF (`High-RNOA Reinvestment Burn` vs. `Low-Return Cash Burn` vs. `Liquidation-Boosted FCF`), and exposes lease-adjusted leverage.
-2. **Reverse-Engineered Expectations Instead of Guessing Terminal `g`**: Computes No-Growth Value (`E_1 / r_E`), **Unlevered No-Growth Anchor (`OI_1/r_F - NFO_0` — holds even when `B_0 <= 0` or `NOA_0 <= 0`)**, **Abnormal Earnings Growth (`AEG`) & Cum-Dividend Normal P/E (`1/r_E`)**, Risky-Growth Benchmark (`B_0 + RE_1 / r_f`), Bond-Floor check (`OI_1/P_NOA` vs. `max(r_f, NBC)`), Implied Growth (`g_implied` & `g_NOA_implied`), Competitive Fade Weight `w` & Half-Life Years, 5-year Bear/Base/Bull **Probability-Weighted Lattice & Asymmetry Skew**, and CAPM-free Expected Return Curves `r(g)`.
-3. **Full Institutional Quantitative Suite**: **Piotroski F-Score (0–9)**, Current / Quick / Cash liquidity ratios, Degree of Operating & Financial Leverage (`DOL`, `DFL`, `DTL`), 5-Factor Extended DuPont (`ROE` tax-windfall detection), full Cash Conversion Cycle (`DSO + DSI - DPO`), `CapEx / D&A`, `OCF / Debt`, **Debt Refinancing Cliff stress test**, **Net Shareholder Yield** (`(Div + Buybacks - Equity Issuance)/MktCap`), Balance-Sheet vs. Cash-Flow Dual Accruals, Sustainable Growth Rate (`SGR`), Dirty-Surplus / `AOCI` Bleed, Goodwill `ASC 350` impairment checks, 5-year `ReOI` serial-acquirer trap detection, 20-day `ADTV` trading liquidity (`$10M` liquidation days at 10% volume), and **zero-extra-request 6M Max Drawdown, Annualized Downside Vol, Daily Skewness & 95% Historical CVaR**.
-4. **Classical + Modern Forensic Accounting & Primary Filing Audits**:
-   - **Statistical Models**: Beneish M-Score, Montier C-Score (0–6), Altman Z / Z'' (with subscription-software SIC guardrails), Dechow F-Score, Multi-Reserve `Q-Score` (R&D + Advertising + LIFO dipping), Quantitative `0.00–1.00` `S-Score`, multi-year non-operating earnings noise & revenue-expense matching correlation, and Benford's Law First-Digit XBRL Audit (`Chi2 df=8` `p-value`).
-   - **Modern Manipulation Signals**: Implied Gross PP&E useful-life extension, bad-debt allowance reserve release, DTA valuation-allowance cookie-jar release, finished-goods vs. raw-material inventory skew, ASC 606 contract-cost & software capitalization creep, non-marketable ecosystem circularity & off-balance purchase obligations, Q4 hockey-stick revenue shifts, **Workforce Overbuilding & Contraction Divergences** (`+15%` headcount vs declining revenue/employee or layoffs during growth), and structural hypergrowth/M&A false-positive filtering.
-   - **Live 10-K / DEF 14A / 8-K / Form 4 / SEC iXBRL Parser**: Auditor & PCAOB ID verification, **CAM YoY shifts & signature-bounded Predecessor Re-Audit detection**, **`Exhibit 21` & foreign `20-F Exhibit 8.1` subsidiary/offshore conduit bloat diffing**, **Official `SEC R1.htm` Multi-Class Share Recovery** (including Berkshire Hathaway `1,500:1` Class-B parity and `GOOGL`/`META`/`CVNA` dual/triple classes), **ASC 280 Business Segment & Product Disaggregation tables** (`table_parser.py` + structured **`FilingSummary.xml` `R*.htm`** XBRL tables including dual-currency `20-F` schedules), **Customer & China/Taiwan concentration extraction**, Gunning Fog & `10-K` bloat tracking, distinct `XBRL` tag count, `ASC 606 Principal-vs-Agent`, Principal vs Non-Principal related-party isolation, anti-activist Poison Pills, `SEC Item 408(a) 10b5-1` adoptions/terminations, **`DEF 14A` Proxy Governance & Summary Compensation Table (`SCT`) Audit** (`--proxy-audit`), **8-Quarter Inflection Trajectory**, **5Y Debt Maturity Wall**, `NT 10-K/Q` / `8-K 4.01/4.02` / `8-K 5.02` CFO/CAO exit checks, and **Discretionary Form 4 selling × Retail Attention**.
-5. **Vertical Sector Specialization (`sector_models.py`)**: Automatic SIC routing across **SaaS / Cyber** (Headline vs. True Post-SBC Rule-of-40, `P/(FCF-SBC)`, Magic Number, GAAP-vs-FCF gap), **Semis / AI Hardware** (Peak-cycle Gross Margin vs. 5Y median, Finished-Goods vs. Raw-Material skew, Purchase Obligations), **Banks** (`P/TBV`, `ROTCE`, `AOCI/TCE`, NIM proxy, Loans/Deposits; checked after REIT `SIC 6798`), **REITs** (`FFO`, `AFFO` proxy, `Div/FFO`, Net Debt/EBITDA), and **Biotech** (Cash Burn Runway in quarters, 1Y Dilution %, Shelf/Trial gates).
-6. **Unrecorded Real-Options & Break-Even Hurdles (`real_options.py`)**: Decomposes market price into Core Accounting Floor + Embedded Option (`$B` and `% MktCap`), reverse-engineers exact 5/7/10-year incremental Revenue & Net Income break-even hurdles (`--use-ttm` also unlocks TTM-anchored 5-year Scenario Lattices), and includes a parameterized Black-Scholes / rNPV boundary pricer (`--option-pv-b`).
-7. **Two-Stage 10-K/Proxy Diff, `6-K` / Guidance Extraction, Point-in-Time Statistical Calibration (`--as-of`, `--preset institutional20`) & Blind Interrogation**: Supports split-adjusted, zero-lookahead historical backtesting via **`--as-of YYYY-MM-DD`** across XBRL facts, SEC submissions, Form 4s, and historical price charts (undoing post-cutoff Yahoo splits cleanly), computes **Spearman Rank IC (`p-value`) & Top-vs-Bottom Tercile/Quintile spreads net of `$10M` market impact** (`pit_validator.py --preset institutional20` or `--cases-file`), slices 9 high-risk 10-K sections (`--diff-10k`), audits `DEF 14A` proxies (`--proxy-audit`), extracts directional/quantitative forward guidance across multi-quarter `8-K Item 2.02` AND foreign `6-K` releases, and emits a bounded **Forensic Interrogation Dossier** (`[E#]`, `[D#]`, `[M#]`, optional `--blind-mode`). Also supports optional `--consensus-eps`, `--short-interest-pct`, and `--borrow-fee-bps` user inputs.
-8. **Real, Entity-Disambiguated Zero-Key Alt-Data (`--alt-data`)**:
-   - **Regulatory & CIK-Exact**: Official **SEC Fails-to-Deliver (`FTD`) archives + Nasdaq Reg SHO Threshold List** squeeze-stress tracking, `Form 144` restricted-stock pre-sale acceleration, `SC 13D/13G` activist filings, IPO 180-day lockup expiry tracker, and 20d `ADTV`.
-   - **SIC-Routed Public APIs** (with automatic `query1`/`query2` market-data failover and polite retry): USASpending.gov rolling T12M vs P12M federal contract obligations, Wikimedia corporate pageview YoY momentum, Hacker News 90d developer mindshare, CFPB financial consumer complaint surges, ClinicalTrials.gov recruiting counts & OpenFDA recalls, and live 10Y Treasury Yield (`^TNX`).
-9. **Multi-Ticker Watchlist, Implementation Shortfall & Squeeze-Correlation Control (`--watchlist`)**: Ranks up to 50 tickers by raw anomaly priority or **Transaction-Cost-Aware Implementable Score (`--sort-by implementable`)** incorporating estimated `$10M` block impact bps (`ADTV` & realized volatility damping), `Silent XBRL Restatements`, `Gov/144` spikes, `Risk-Parity` weights, `Mob Regime` guardrails, 6-month daily return correlation matrices, and Top-N auto-interrogation (`--interrogate-top N`).
+`edgar-xray` runs on **Python 3.10+ using only the standard library** (`0 pip install`, `$0/month`, no API keys). It pulls primary SEC EDGAR XBRL & HTML filings (`10-K`, `20-F`, `10-Q`, `8-K`, `6-K`, `DEF 14A`, `Form 4`, `Form 144`, `SC 13D/13G`), reconciles operating vs. financing balance sheet identities to `$0.00`, strips dual-class share and sub-segment parsing traps, diffs two years of filings, and outputs reproducible Markdown screens or citation-grounded LLM interrogation dossiers.
 
 ---
 
-## Zero-Dependency Quickstart
+## 30-Second Quickstart
 
-Requires **Python 3.10+** (standard library only — zero `pip install` needed).
-
-Per SEC EDGAR Fair Access Policy, export `SEC_EDGAR_USER_AGENT` with your application name and contact email before querying SEC endpoints:
+Per SEC EDGAR Fair Access Policy, export `SEC_EDGAR_USER_AGENT` with an application name and contact email before running:
 
 ```bash
 export SEC_EDGAR_USER_AGENT="MyResearchApp/1.0 (you@domain.com)"
 
-# 1. Fast Core Accounting Value & Quantitative Screen
-python3 skills/edgar-xray/scripts/value_engine.py MCD
-python3 skills/edgar-xray/scripts/value_engine.py NVDA --use-ttm
-python3 skills/edgar-xray/scripts/value_engine.py BABA --ads-ratio 8
+# 1. Core Accounting Value, Balance-Sheet Identity Audit & Implied Growth
+python3 skills/edgar-xray/scripts/value_engine.py BRK-B
 
-# 2. Full Institutional X-Ray (10-K/8-K/Form 4 + Peer Basket + Q/S-Score + Real Public Alt-Data)
-python3 skills/edgar-xray/scripts/xray_engine.py AVGO --alt-data
-python3 skills/edgar-xray/scripts/xray_engine.py PANW
-python3 skills/edgar-xray/scripts/xray_engine.py JPM --alt-data --skip-10k --skip-form4
+# 2. Full X-Ray: Multi-Class R1 Shares + FilingSummary Segments + 2Y 10-K Diff + Alt-Data
+python3 skills/edgar-xray/scripts/xray_engine.py NVDA --diff-10k --alt-data
 
-# 3. Two-Year 10-K Footnote Diff + TTM Scenario Lattice + Real-Options SOTP
-python3 skills/edgar-xray/scripts/xray_engine.py PANW --diff-10k --alt-data
-python3 skills/edgar-xray/scripts/xray_engine.py NVDA --use-ttm --skip-form4
-python3 skills/edgar-xray/scripts/xray_engine.py TSLA --option-pv-b 900 --option-capex-b 150 --option-years 6 --option-vol 0.55 --option-prob 0.35
-
-# 4. Two-Stage Screening -> Frontier-Model Interrogation Dossier (Zero-Key or --llm-audit)
-python3 skills/edgar-xray/scripts/xray_engine.py PANW --dossier --blind-mode
+# 3. Transaction-Cost-Ranked Watchlist -> Top-1 Frontier Interrogation Dossier
 python3 skills/edgar-xray/scripts/xray_engine.py --watchlist NVDA,AVGO,PANW,SMCI,DUOL --sort-by implementable --interrogate-top 1
-
-# 5. Zero-Lookahead Point-in-Time Historical Audit, 20-Stock Statistical Calibration & Offline Mode
-python3 skills/edgar-xray/scripts/xray_engine.py NVDA --as-of 2024-05-01 --skip-10k --skip-form4
-python3 skills/edgar-xray/scripts/pit_validator.py --preset institutional20 --horizon-days 365
-python3 skills/edgar-xray/scripts/xray_engine.py DELISTED --cik 0001618921 --no-quote
-python3 skills/edgar-xray/scripts/xray_engine.py BRK-B --diff-10k --consensus-eps 32.00 --short-interest-pct 1.2 --borrow-fee-bps 35
 ```
 
 ### Install as an Agent Skill
 
-Install directly via Vercel's open Agent Skills CLI (`skills.sh` / SkillsMP compatible) or copy `skills/edgar-xray/`:
+Compatible with Claude Code, Codex CLI, Cursor, and Antigravity (`skills.sh` / Open Agent Skills):
 
 ```bash
-# Universal Agent Skills Installer (Claude Code, Cursor, Codex, Antigravity, etc.)
 npx skills add aw3703/edgar-xray
 
-# Or copy manually into your coding agent's skills directory:
+# Or copy manually:
 cp -R skills/edgar-xray ~/.agents/skills/    # Antigravity / Open Agent Skills
 cp -R skills/edgar-xray ~/.claude/skills/    # Claude Code
 cp -R skills/edgar-xray ~/.codex/skills/     # Codex CLI
@@ -76,36 +38,93 @@ cp -R skills/edgar-xray ~/.codex/skills/     # Codex CLI
 
 ---
 
-## Verified Live Output Snapshot (SEC EDGAR + Public Market Quotes, 2026-12-27)
+## What It Catches on Live SEC Filings
 
-Verified outputs produced deterministically with `Identity Audit = $0.00` across every company:
+Most lightweight SEC scripts trust top-level `companyfacts` JSON and naive HTML regexes. Verified live outputs below demonstrate four common structural failures caught deterministically (`Identity Audit Error = $0.0000`):
 
-| Ticker | Ent P/E | `g_implied` | Spec% | Unlevered Anchor | Piotroski F | S-Score | Beneish M | Dechow F | 6M MaxDD | Key Observed Signals |
-| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :--- |
-| **MCD** | `24.81x` | `N/A` (`g_NOA 4.73%`) | `53.0%` | `$115.98/sh` | `6/9` | `—` | `-2.59` | `—` | `-18.2%` | Negative equity `-$1.79B`; Bond-Floor Alert (`4.03% < 4.30%`); `AEG = $38.2M` |
-| **NVDA** | `28.31x` | `5.7%` | `60.8%` | `—` | `5/9` | `0.04` | `-1.15` | `1.45` | `—` | `--no-quote`: `OLLEV = 0.40x`, `CapEx/D&A = 2.13x`, `OCF/Debt = 12.13x`, `Refi Bench = 5.80%` |
-| **AVGO** | `40.67x` | `7.03%` | `73.5%` | `$118.31/sh` | `8/9` | `0.96` | `-1.23` | `1.93` | `-31.8%` | `DSO +27.4d`, `SBC $8.33B` absorbed buybacks, `$130.47B` Purchase Obligations, `Form 144: 9 (90d)` |
-| **SMCI** | `6.87x` | `-15.6%` | `-35.8%` | `—` | `3/9` | `0.38` | `0.11` | `3.85` | `—` | Ranked `#1` in watchlist: `11` Silent XBRL Restatements, `20` Gov/144 alerts, `M = 0.11`, `F = 3.85` |
-| **PANW** | `6388.25x` | `N/A` | `99.2%` | `—` | `4/9` | `0.14` | `-2.49` | `3.09` | `—` | `4` Silent XBRL Restatements, `10` Gov/144 alerts, M&A/Purchase-Accounting Goodwill context |
-| **DUOL** | `20.07x` | `4.9%` | `45.5%` | `—` | `4/9` | `0.54` | `-1.70` | `0.77` | `—` | Cleanest in watchlist (`0` ModFlags, `0` Restatements), `20d ADTV = $153.9M` |
-| **JPM** | `—` | `—` | `—` | `—` | `Excluded` | `—` | `Excluded` | `Excluded` | `—` | Financial Sector Guardrail (`SIC 6021`), `SC 13D = 6`, `CFPB 180d = 12,926` complaints (`-6.7%`) |
+- **Multi-Class Cover-Page Share Recovery (`sec:R1.htm`)**: `BRK-B` and `CVNA` understate market cap if only single-class XBRL tags are read. Parsing `R1.htm` recovers `2,124,519,594` Class-B-equivalent shares for `BRK-B` (`$1,248.88B` Market Cap, `18.65x` P/E) and `1,103,261,100` Class A+B shares for `CVNA` (`$88.98B` Market Cap, `63.24x` P/E).
+- **Hierarchical XBRL Segment Tables (`FilingSummary.xml` -> `R*.htm`)**: On `LLY`, `R48.htm` mixes therapeutic area subtotals (`Cardiometabolic Health`) with underlying product rows (`Product | U.S.` + `Product | Outside U.S.`). Collapsing hierarchical parent rollups produces leaf-level product revenue at exact `1.000` GAAP reconciliation (`Mounjaro $22.97B, +99.0% YoY`; `Zepbound $13.54B, +174.9%`; `Verzenio $5.72B, +7.8%`; `Trulicity $4.28B, -18.6%`).
+- **Dual-Currency Foreign `20-F` & `6-K` Earnings Fallback (`--ads-ratio 8`)**: On `BABA`, `FilingSummary` resolves CNY-consistent segment YoY growth alongside USD levels (ratio `1.085`: `Alibaba China E-commerce Group 49.9%, +9.0%`; `All others 22.9%, -24.8%`; `Cloud intelligence group 14.2%, +34.0%`), with automatic `6-K` earnings release parsing when `8-K Item 2.02` is absent.
+- **SEC Fails-to-Deliver & Reg SHO + User Consensus/Borrow Hooks**: Scans bi-monthly SEC `cnsfails` archives and Nasdaq Reg SHO threshold lists (`GME`: `11` FTD days, peak `$5.03M`; `NVDA`: `18` FTD days, peak `$50.79M`) alongside optional `--consensus-eps`, `--short-interest-pct`, and `--borrow-fee-bps` inputs.
+
+### Point-in-Time Out-of-Sample Calibration (`as-of 2024-05-01`, 365d Forward)
+
+Run cleanly without future data leakage via `python3 skills/edgar-xray/scripts/pit_validator.py --preset institutional20 --horizon-days 365`:
+
+- **Coverage**: `20 / 20` equities resolved with strict `FY Cut < 2024-05-01` and `All Zero-Lookahead & Identity Invariants Passed: True`.
+- **Single-Name Pre-Crisis Detection**: Flagged `SMCI` on `2024-05-01` (`FY Cut 2023-06-30`: `Dechow F = 1.80`, `Beneish M = -1.93`, `10` governance alerts) prior to its `-55.7%` 365-day return.
+- **Cross-Sectional Rank IC & Tercile Spread (Net of `$10M` Block Impact)**:
+
+| Factor | Alignment | N | Rank IC | `p-val` | Top Mean | Bot Mean | RT Impact | Net Spread |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Beneish M-Score | Lower=Clean | 18 | `+0.393` | `0.106` | `+67.0%` | `+8.0%` | `33 bps` | `+58.7%` |
+| Piotroski F-Score | Higher=Bullish | 18 | `+0.349` | `0.156` | `+38.6%` | `+12.8%` | `26 bps` | `+25.6%` |
+| Dechow F-Score | Lower=Clean | 18 | `+0.315` | `0.203` | `+42.9%` | `+17.8%` | `32 bps` | `+24.8%` |
+| Implied Residual Growth (`g_imp`) | Lower=Cheap | 15 | `+0.129` | `0.648` | `+55.4%` | `+10.0%` | `32 bps` | `+45.1%` |
+| Speculation Weight % | Lower=Anchored | 20 | `+0.002` | `0.995` | `+28.7%` | `+31.0%` | `30 bps` | `-2.6%` |
+| Modern EM Flags | Lower=Clean | 20 | `-0.140` | `0.557` | `+28.3%` | `+18.5%` | `24 bps` | `+9.6%` |
+
+> **Statistical Power Notice**: In an `N = 20` cross-section during an AI growth rally, quality/forensic screens show positive rank correlation while naive low-speculation valuation shows zero cross-sectional edge (`p = 0.995`), and no single factor reaches `p < 0.05`. Supply `--cases-file` with `>= 100` equities across multiple rebalance dates before calibrating factor weights.
+
+---
+
+## CLI Cookbook
+
+```bash
+# Trailing Twelve Months (TTM) + Q4 Hockey-Stick check & Foreign 20-F ADR adjustment
+python3 skills/edgar-xray/scripts/value_engine.py NVDA --use-ttm
+python3 skills/edgar-xray/scripts/value_engine.py BABA --ads-ratio 8 --diff-10k
+
+# Sector models (SaaS post-SBC Rule-of-40, Semis inventory skew, Banks P/TBV, REITs AFFO, Biotech runway)
+python3 skills/edgar-xray/scripts/xray_engine.py PANW --diff-10k --proxy-audit --alt-data
+python3 skills/edgar-xray/scripts/xray_engine.py JPM --alt-data --skip-10k --skip-form4
+
+# Unrecorded Real Options / Black-Scholes-rNPV hurdle & Optional Street Consensus / Short Borrow Inputs
+python3 skills/edgar-xray/scripts/xray_engine.py TSLA --option-pv-b 900 --option-capex-b 150 --option-years 6 --option-vol 0.55 --option-prob 0.35
+python3 skills/edgar-xray/scripts/xray_engine.py NVDA --diff-10k --consensus-eps 4.25 --short-interest-pct 1.15 --borrow-fee-bps 25
+
+# Blinded Frontier-Model Interrogation Dossier & Delisted Direct-CIK Offline Screen
+python3 skills/edgar-xray/scripts/xray_engine.py PANW --dossier --blind-mode
+python3 skills/edgar-xray/scripts/xray_engine.py DELISTED --cik 0001618921 --no-quote
+
+# Zero-Lookahead Point-in-Time Backtest & Custom Multi-Date Validation Sample
+python3 skills/edgar-xray/scripts/xray_engine.py NVDA --as-of 2024-05-01 --skip-10k --skip-form4
+python3 skills/edgar-xray/scripts/pit_validator.py --cases-file my_universe.csv --horizon-days 365
+```
+
+---
+
+## Architecture & Module Map
+
+| Module | Core Capabilities |
+| :--- | :--- |
+| [edgar_client.py](skills/edgar-xray/scripts/edgar_client.py) | SEC submissions & XBRL `companyfacts` client, `R1.htm` multi-class share parser, `FilingSummary.xml` segment fetcher, `8-K`/`6-K` earnings exhibits, split-adjusted `--as-of` historical chart slicing, `query1 -> query2` host failover, and polite rate throttling. |
+| [value_engine.py](skills/edgar-xray/scripts/value_engine.py) | GAAP `$0.00` operating-vs-financing reformulation (`NOA`, `NFO`, `OLLEV`), negative-NOA float value, off-balance intangible capital tracking, unlevered valuation anchors, `g_implied`, competitive fade `w`, Piotroski F, CCC, DuPont, ADTV liquidity, and 6M risk metrics. |
+| [xray_engine.py](skills/edgar-xray/scripts/xray_engine.py) | Orchestrator combining Q/S-Score, Dechow F, Benford `Chi2`, Modern EM flags, Form 4/144 + attention timing, borrow/squeeze playbook, Risk-Parity correlation watchlist, and top-N auto-interrogation. |
+| [table_parser.py](skills/edgar-xray/scripts/table_parser.py) | Zero-dep HTML table parser for SEC `DEF 14A` Summary Compensation Tables and `10-K` / `20-F` / `FilingSummary` `R*.htm` segment/product tables (including dual-currency `20-F` FX alignment & hierarchical leaf deduplication). |
+| [filing_diff.py](skills/edgar-xray/scripts/filing_diff.py) | Two-year `10-K`/`20-F` risk-section & footnote diffing, PCAOB auditor & CAM signature-bounded checks, Exhibit 21 / 8.1 offshore conduit diffing, Poison Pill / Item 408 / ASC 606 scans, and `8-K`/`6-K` directional guidance extraction. |
+| [sector_models.py](skills/edgar-xray/scripts/sector_models.py) & [real_options.py](skills/edgar-xray/scripts/real_options.py) | SIC-routed vertical KPIs (SaaS, Semis, Banks, REITs, Biotech), 5Y probability-weighted lattices, multi-year revenue/earnings break-even hurdles, and Black-Scholes / rNPV real-option pricer. |
+| [proxy_audit.py](skills/edgar-xray/scripts/proxy_audit.py) & [interrogation.py](skills/edgar-xray/scripts/interrogation.py) | Active share-pledging & CEO pay-for-non-performance proxy audits; token-budgeted `[E#]`/`[D#]`/`[M#]` audit dossiers with `--blind-mode` unmasking. |
+| [alt_data.py](skills/edgar-xray/scripts/alt_data.py) & [pit_validator.py](skills/edgar-xray/scripts/pit_validator.py) | Official SEC FTD zip + Nasdaq Reg SHO lists, USASpending, Wikimedia, Hacker News `/api/v1/search`, CFPB, ClinicalTrials/OpenFDA; PIT Spearman Rank IC & Student-$t$ calibration engine. |
+
+See [references/methodology.md](skills/edgar-xray/references/methodology.md) and [SKILL.md](skills/edgar-xray/SKILL.md) for formula definitions and agent orchestration instructions.
 
 ---
 
 ## Honest Methodological Boundaries
 
-- **Financial Institutions (`SIC 6000–6999`)**: Standard operating-vs-financing separation (`NOA`/`NFO`), Beneish M-Score, Altman Z-Score, and Dechow F-Score are automatically disabled for banks, insurers, and broker-dealers. Use CFPB consumer complaints (`--alt-data`), dirty-surplus `AOCI` checks, Form 4/144 ownership tracking, and `8-K`/footnote scans instead.
-- **No Bundled Paid Sell-Side Consensus or Prime-Broker Feeds**: Free SEC EDGAR does not redistribute proprietary Wall Street consensus KPIs or broker short-borrow rates; supply `--consensus-eps`, `--short-interest-pct`, and `--borrow-fee-bps` explicitly when incorporating licensed market feeds alongside free official SEC FTD & Nasdaq Reg SHO data.
-- **Collusive Off-Book Cash Fabrication**: XBRL ratios alone cannot isolate symmetric cash-and-revenue fabrication; pair automated screens with primary `10-K` footnote reading and zero-MNPI field diligence.
+- **Financial Institutions (`SIC 6000–6999`)**: Standard operating-vs-financing balance sheet separation (`NOA`/`NFO`), Beneish M-Score, Altman Z-Score, and Dechow F-Score do not apply to banks, insurers, or broker-dealers and are automatically disabled; use `P/TBV`, `AOCI/TCE`, CFPB complaints, and Form 4/144 monitoring instead.
+- **No Bundled Paid Consensus or Prime-Broker Feeds**: Free public APIs do not include real-time Wall Street consensus estimate revision curves or broker short-borrow rates. Pass `--consensus-eps`, `--short-interest-pct`, and `--borrow-fee-bps` explicitly when combining licensed terminal feeds with free SEC FTD / Reg SHO data.
+- **Free Alt-Data Entity Ambiguity & Collusive Fraud**: Ambiguous single-word company names (e.g., seasonal text overlap in public tech forums) remain noisy without commercial entity linking, and XBRL ratios alone cannot isolate collusive off-book cash-and-revenue fabrication without primary `10-K` footnote review.
 
 ---
 
 ## Legal, Compliance & Data Source Notice
 
-- **Educational & Research Tool Only — Not Investment Advice**: Nothing in this repository or its generated outputs constitutes personalized investment, legal, or tax advice, nor a solicitation or recommendation to buy, sell, or short any security.
-- **No Assertions of Fraud or Misconduct**: Statistical scores (`Beneish M`, `Dechow F`, `Montier C`, `Benford MAD`), reserve shifts, and SEC filing/Alt-Data alerts measure quantitative accounting characteristics and public disclosure patterns only. They do not establish securities fraud or GAAP violations.
+- **Educational & Research Tool Only — Not Investment Advice**: Nothing in this repository or its generated outputs constitutes personalized investment, legal, or tax advice, or a solicitation or recommendation to buy, sell, or short any security.
+- **No Assertions of Fraud or Misconduct**: Statistical scores (`Beneish M`, `Dechow F`, `Montier C`, `Benford MAD`), reserve shifts, and SEC/Alt-Data alerts measure quantitative accounting characteristics and public disclosure patterns only; they do not establish securities fraud or GAAP violations.
 - **SEC EDGAR Fair Access Compliance**: Financial data and filing texts originate from public SEC EDGAR APIs (`data.sec.gov` / `www.sec.gov`). Set `SEC_EDGAR_USER_AGENT` accurately and respect SEC rate limits (this client enforces polite throttling and exponential retry backoff).
-- **Optional Yahoo Finance Convenience Notice**: When neither `--price` nor `--no-quote` is supplied, the engine optionally queries Yahoo Finance (`query1.finance.yahoo.com`) solely as a personal, non-commercial research convenience for share prices, 20d `ADTV`, and realized volatility. Commercial, automated, or redistribution workflows should pass `--price` from a licensed feed or run with `--no-quote`.
+- **Optional Yahoo Finance Convenience Notice**: When neither `--price` nor `--no-quote` is supplied, the engine optionally queries Yahoo Finance (`query1.finance.yahoo.com` with `query2` failover) solely as a personal, non-commercial research convenience for share prices, 20d `ADTV`, and realized volatility. Commercial, automated, or redistribution workflows should pass `--price` from a licensed feed or run with `--no-quote`.
 - **AS-IS Disclaimer**: Provided "AS IS" under the MIT License without warranty of accuracy or completeness; always verify outputs against primary SEC filings.
 
 ## License

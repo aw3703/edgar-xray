@@ -126,7 +126,7 @@ def _clean_cells(row: list[str]) -> list[str]:
     out: list[str] = []
     for raw in row:
         tok = re.sub(r"\s+", " ", raw).strip()
-        if not tok or tok == "$":
+        if not tok or tok in {"$", "¥", "￥", "€", "£"}:
             continue
         if tok == "%":
             if out:
@@ -149,7 +149,7 @@ def _parse_num_token(tok: str, dash_as_zero: bool = False) -> float | None:
     if s.startswith("(") and s.endswith(")"):
         neg = True
         s = s[1:-1].strip()
-    s = s.replace("$", "").replace(",", "").replace(" ", "")
+    s = re.sub(r"[$¥￥€£,\s]", "", s)
     if not s:
         return None
     if not re.fullmatch(r"[+-]?\d+(?:\.\d+)?", s):
@@ -719,59 +719,24 @@ def _parse_segment_candidate(pre_txt: str, raw_rows: list[list[str]]) -> dict | 
     }
 
 
-def extract_segment_table(
-    raw_10k_html: str,
-    consolidated_revenue: float | None = None,
+def _finalize_segment_result(
+    raw_segments: list[dict],
+    table_kind: str,
+    latest_year: int | None,
+    prior_year: int | None,
+    scale: float,
+    recon_ratio: float | None,
+    source_label: str | None = None,
 ) -> dict:
-    """Parse ASC 280 Business Segment or Product Revenue Disaggregation table and flag Hidden Segment Erosion."""
-    if not raw_10k_html:
-        return {"available": False, "reason": "Empty 10-K/20-F HTML."}
-
-    tables = extract_html_tables(raw_10k_html)
-    best: dict | None = None
-    best_score = -10_000.0
-
-    for pre_txt, raw_rows in tables:
-        cand = _parse_segment_candidate(pre_txt, raw_rows)
-        if cand is None:
-            continue
-
-        sum_raw = sum(s["latest_rev"] for s in cand["raw_segments"])
-        scale = cand["scale"]
-        recon_ratio = None
-        if consolidated_revenue and consolidated_revenue > 0 and sum_raw > 0:
-            # Auto-infer millions/thousands if scale marker lived outside immediate pre-text window
-            if scale == 1.0 and sum_raw < 5_000_000 and consolidated_revenue > 10_000_000:
-                for trial in (1_000_000.0, 1_000.0):
-                    r_t = (sum_raw * trial) / consolidated_revenue
-                    if 0.70 <= r_t <= 1.30:
-                        scale = trial
-                        break
-            recon_ratio = (sum_raw * scale) / consolidated_revenue
-            if recon_ratio < 0.50 or recon_ratio > 1.45:
-                continue
-        score = cand["base_score"]
-        if recon_ratio is not None:
-            # Tighter reconciliation to audited GAAP consolidated revenue earns highest priority
-            score += max(0.0, 60.0 - abs(1.0 - recon_ratio) * 120.0)
-        if score > best_score:
-            best_score = score
-            cand["final_scale"] = scale
-            cand["recon_ratio"] = recon_ratio
-            best = cand
-
-    if best is None:
-        return {"available": False, "reason": "No reconciled ASC 280 segment/product revenue table matched."}
-
-    scale = best["final_scale"]
+    """Scale parsed segment rows, compute YoY growth & Hidden Segment Erosion flags."""
     segs_scaled: list[dict] = []
-    for s in best["raw_segments"]:
+    for s in raw_segments:
         seg_name = re.sub(r"(?:\(\s*(?:\d{1,2}|[a-z])\s*\))+$", "", s["name"]).strip()
         l_rev = s["latest_rev"] * scale
         p_rev = s["prior_rev"] * scale
         yoy = ((l_rev - p_rev) / p_rev) if p_rev > 0 else None
-        l_prof = (s["latest_profit"] * scale) if s["latest_profit"] is not None else None
-        p_prof = (s["prior_profit"] * scale) if s["prior_profit"] is not None else None
+        l_prof = (s["latest_profit"] * scale) if s.get("latest_profit") is not None else None
+        p_prof = (s["prior_profit"] * scale) if s.get("prior_profit") is not None else None
         p_yoy = ((l_prof - p_prof) / abs(p_prof)) if (l_prof is not None and p_prof is not None and abs(p_prof) > 1e-6) else None
         segs_scaled.append(
             {
@@ -830,13 +795,13 @@ def extract_segment_table(
             f"Hidden Segment Erosion: Core segment '{worst['name']}' ({worst['rev_share_pct']:.1%} share) contracted {worst['yoy_growth']:+.1%} YoY {driver_note}."
         )
 
-    return {
+    out = {
         "available": True,
-        "table_kind": best["kind"],
-        "latest_year": best["latest_year"],
-        "prior_year": best["prior_year"],
+        "table_kind": table_kind,
+        "latest_year": latest_year,
+        "prior_year": prior_year,
         "unit_scale": scale,
-        "reconciliation_ratio": best["recon_ratio"],
+        "reconciliation_ratio": recon_ratio,
         "total_segment_revenue": tot_l,
         "total_segment_yoy": total_yoy,
         "segments": segs_scaled[:8],
@@ -847,3 +812,324 @@ def extract_segment_table(
         "hidden_segment_erosion_flag": hidden_erosion,
         "segment_flags": flags,
     }
+    if source_label:
+        out["source"] = source_label
+    return out
+
+
+def extract_segment_table(
+    raw_10k_html: str,
+    consolidated_revenue: float | None = None,
+) -> dict:
+    """Parse ASC 280 Business Segment or Product Revenue Disaggregation table and flag Hidden Segment Erosion."""
+    if not raw_10k_html:
+        return {"available": False, "reason": "Empty 10-K/20-F HTML."}
+
+    tables = extract_html_tables(raw_10k_html)
+    best: dict | None = None
+    best_score = -10_000.0
+
+    for pre_txt, raw_rows in tables:
+        cand = _parse_segment_candidate(pre_txt, raw_rows)
+        if cand is None:
+            continue
+
+        sum_raw = sum(s["latest_rev"] for s in cand["raw_segments"])
+        scale = cand["scale"]
+        recon_ratio = None
+        if consolidated_revenue and consolidated_revenue > 0 and sum_raw > 0:
+            # Auto-infer millions/thousands if scale marker lived outside immediate pre-text window
+            if scale == 1.0 and sum_raw < 5_000_000 and consolidated_revenue > 10_000_000:
+                for trial in (1_000_000.0, 1_000.0):
+                    r_t = (sum_raw * trial) / consolidated_revenue
+                    if 0.70 <= r_t <= 1.30:
+                        scale = trial
+                        break
+            recon_ratio = (sum_raw * scale) / consolidated_revenue
+            if recon_ratio < 0.50 or recon_ratio > 1.45:
+                continue
+        score = cand["base_score"]
+        if recon_ratio is not None:
+            # Tighter reconciliation to audited GAAP consolidated revenue earns highest priority
+            score += max(0.0, 60.0 - abs(1.0 - recon_ratio) * 120.0)
+        if score > best_score:
+            best_score = score
+            cand["final_scale"] = scale
+            cand["recon_ratio"] = recon_ratio
+            best = cand
+
+    if best is None:
+        return {"available": False, "reason": "No reconciled ASC 280 segment/product revenue table matched."}
+
+    return _finalize_segment_result(
+        best["raw_segments"],
+        best["kind"],
+        best["latest_year"],
+        best["prior_year"],
+        best["final_scale"],
+        best["recon_ratio"],
+    )
+
+
+_RFILE_GEO_SUFFIX_RE = re.compile(
+    r"^(?P<parent>.+?)\s*\|\s*(?:u\.?s\.?|united\s+states|outside\s+u\.?s\.?|non-u\.?s\.?|"
+    r"international|rest\s+of\s+(?:the\s+)?world|europe|emea|apac|china|japan|americas|all\s+other)\s*$",
+    re.IGNORECASE,
+)
+_RFILE_SEG_PREFIX_RE = re.compile(
+    r"^(?:total\s+segments?|all\s+segments?|consolidated|reportable\s+segments?)\s*\|\s*",
+    re.IGNORECASE,
+)
+
+
+def _collapse_hierarchical_subtotals(segs: list[dict]) -> list[dict]:
+    """Drop category subtotal rows when immediately followed by >=2 contiguous child rows summing to them."""
+    if len(segs) < 3:
+        return segs
+    out: list[dict] = []
+    i = 0
+    n = len(segs)
+    while i < n:
+        parent = segs[i]
+        tgt_l = parent["latest_rev"]
+        tgt_p = parent["prior_rev"]
+        tol_l = max(3.0, 0.015 * abs(tgt_l))
+        tol_p = max(3.0, 0.025 * abs(tgt_p))
+        matched_end: int | None = None
+        if n - i >= 3 and tgt_l > 0:
+            acc_l = 0.0
+            acc_p = 0.0
+            for j in range(i + 1, n):
+                acc_l += segs[j]["latest_rev"]
+                acc_p += segs[j]["prior_rev"]
+                if j >= i + 2 and abs(acc_l - tgt_l) <= tol_l and abs(acc_p - tgt_p) <= tol_p:
+                    matched_end = j
+                    break
+                if acc_l > tgt_l + tol_l:
+                    break
+        if matched_end is not None:
+            out.extend(segs[i + 1 : matched_end + 1])
+            i = matched_end + 1
+        else:
+            out.append(parent)
+            i += 1
+    return out
+
+
+def parse_sec_rfile_segment_table(
+    raw_r_html: str,
+    short_name: str = "",
+    consolidated_revenue: float | None = None,
+) -> dict:
+    """Parse structured SEC XBRL FilingSummary R*.htm segment/product revenue tables (including dual-currency 20-F)."""
+    if not raw_r_html:
+        return {"available": False, "reason": "Empty R*.htm HTML."}
+
+    tables = extract_html_tables(raw_r_html)
+    for _pre, raw_rows in tables:
+        if len(raw_rows) < 4:
+            continue
+        hdr0 = " ".join(_clean_cells(raw_rows[0])).lower()
+        row1_clean = _clean_cells(raw_rows[1])
+        col_specs: list[tuple[int, int, str]] = []
+        for idx, tok in enumerate(row1_clean):
+            m_yr = _YEAR_TOK_RE.search(tok)
+            if not m_yr:
+                continue
+            yr = int(m_yr.group(1))
+            cur = "USD"
+            low_t = tok.lower()
+            if "cny" in low_t or "rmb" in low_t or "¥" in tok:
+                cur = "CNY"
+            elif "eur" in low_t or "€" in tok:
+                cur = "EUR"
+            elif "jpy" in low_t:
+                cur = "JPY"
+            elif "gbp" in low_t or "£" in tok:
+                cur = "GBP"
+            elif "usd" in low_t or "$" in tok:
+                cur = "USD"
+            col_specs.append((idx, yr, cur))
+
+        if len(col_specs) < 2:
+            continue
+
+        # Select latest two distinct years sharing the same currency for apples-to-apples YoY growth
+        by_cur: dict[str, dict[int, int]] = {}
+        for idx, yr, cur in col_specs:
+            by_cur.setdefault(cur, {})
+            if yr not in by_cur[cur]:
+                by_cur[cur][yr] = idx
+
+        best_cur = max(by_cur.keys(), key=lambda c: (len(by_cur[c]), 1 if c == "USD" else 0))
+        yr_map = by_cur[best_cur]
+        if len(yr_map) < 2:
+            continue
+        yrs_desc = sorted(yr_map.keys(), reverse=True)
+        latest_yr, prior_yr = yrs_desc[0], yrs_desc[1]
+        l_col, p_col = yr_map[latest_yr], yr_map[prior_yr]
+        n_cols = len(col_specs)
+        usd_latest_col = by_cur.get("USD", {}).get(latest_yr) if best_cur != "USD" else None
+
+        scale = _detect_unit_scale(hdr0)
+        if scale == 1.0:
+            if re.search(r"\bin\s+billions\b", hdr0, re.IGNORECASE):
+                scale = 1_000_000_000.0
+            elif re.search(r"\bin\s+millions\b", hdr0, re.IGNORECASE):
+                scale = 1_000_000.0
+            elif re.search(r"\bin\s+thousands\b", hdr0, re.IGNORECASE):
+                scale = 1_000.0
+        fx_to_usd = 1.0
+        cur_member: str | None = None
+        skip_member = False
+        parent_entries: dict[str, dict] = {}
+        geo_child_agg: dict[str, dict] = {}
+        merged_order: list[str] = []
+
+        for raw_r in raw_rows[2:]:
+            cleaned_r = _clean_cells(raw_r)
+            if not cleaned_r:
+                continue
+            first_raw = cleaned_r[0]
+            if first_raw.startswith("- Definition") or len(first_raw) > 160:
+                continue
+            if "[line items]" in first_raw.lower() or "revenue breakdown" in first_raw.lower():
+                continue
+
+            tail = raw_r[-n_cols:] if len(raw_r) >= n_cols else []
+            l_val = _parse_num_token(tail[l_col]) if l_col < len(tail) else None
+            p_val = _parse_num_token(tail[p_col]) if p_col < len(tail) else None
+
+            if cur_member is None and l_val is not None and usd_latest_col is not None and usd_latest_col < len(tail):
+                usd_top = _parse_num_token(tail[usd_latest_col])
+                if usd_top and l_val > 0:
+                    fx_to_usd = usd_top / l_val
+
+            is_header_row = (len(cleaned_r) == 1) or (
+                l_val is None and p_val is None and not any(_parse_num_token(c) is not None for c in tail)
+            )
+
+            if is_header_row:
+                cand_name = _RFILE_SEG_PREFIX_RE.sub("", first_raw).replace("[Member]", "").strip()
+                low_c = cand_name.lower()
+                if not cand_name or any(
+                    bad in low_c
+                    for bad in (
+                        "unallocated",
+                        "inter-segment",
+                        "intersegment",
+                        "elimination",
+                        "reconciling",
+                        "corporate",
+                        "other items",
+                        "segment reconciling",
+                        "operating businesses",
+                        "headquarters",
+                    )
+                ) or low_c in {"total segments", "all other segments", "other", "consolidated"}:
+                    cur_member = None
+                    skip_member = True
+                else:
+                    cur_member = cand_name
+                    skip_member = False
+                continue
+
+            if skip_member or cur_member is None or l_val is None or p_val is None or l_val <= 0:
+                continue
+
+            lbl_low = first_raw.lower()
+            is_rev_line = bool(
+                re.fullmatch(
+                    r"(?:revenues?|total\s+revenues?|revenue\s+from\s+contracts?\s+with\s+customers|net\s+sales|external\s+revenues?)",
+                    lbl_low,
+                )
+            )
+            is_prof_line = bool(
+                re.search(r"(?:income\s*\(?loss\)?\s*from\s+operations|operating\s+income|adjusted\s+ebita|segment\s+profit)", lbl_low)
+            )
+            if not is_rev_line and not is_prof_line:
+                continue
+
+            m_geo_child = _RFILE_GEO_SUFFIX_RE.match(cur_member)
+            target_map = geo_child_agg if m_geo_child else parent_entries
+            key_name = m_geo_child.group("parent").strip() if m_geo_child else cur_member
+            if key_name not in merged_order:
+                merged_order.append(key_name)
+            if key_name not in target_map:
+                target_map[key_name] = {
+                    "name": key_name,
+                    "latest_rev": 0.0,
+                    "prior_rev": 0.0,
+                    "latest_profit": None,
+                    "prior_profit": None,
+                }
+            if is_rev_line:
+                if m_geo_child:
+                    target_map[key_name]["latest_rev"] += l_val * fx_to_usd
+                    target_map[key_name]["prior_rev"] += p_val * fx_to_usd
+                elif target_map[key_name]["latest_rev"] == 0.0:
+                    target_map[key_name]["latest_rev"] = l_val * fx_to_usd
+                    target_map[key_name]["prior_rev"] = p_val * fx_to_usd
+            elif is_prof_line and not m_geo_child:
+                target_map[key_name]["latest_profit"] = l_val * fx_to_usd
+                target_map[key_name]["prior_profit"] = p_val * fx_to_usd
+
+        # Prefer reportable non-geo segments when they reconcile; otherwise merge Product + Product|Geo and collapse rollups
+        geo_only_names = {"u.s.", "us", "united states", "outside u.s.", "non-u.s.", "international", "other international"}
+        non_geo_parents = _collapse_hierarchical_subtotals(
+            [v for k, v in parent_entries.items() if k.lower() not in geo_only_names and v["latest_rev"] > 0]
+        )
+        merged_entries: list[dict] = []
+        for k in merged_order:
+            if k.lower() in geo_only_names:
+                continue
+            cand_entry = parent_entries.get(k) if (k in parent_entries and parent_entries[k]["latest_rev"] > 0) else geo_child_agg.get(k)
+            if cand_entry and cand_entry["latest_rev"] > 0:
+                merged_entries.append(cand_entry)
+        merged_collapsed = _collapse_hierarchical_subtotals(merged_entries)
+
+        def _reconciles_ok(segs_c: list[dict]) -> bool:
+            if len(segs_c) < 2:
+                return False
+            if not (consolidated_revenue and consolidated_revenue > 0):
+                return True
+            r_c = (sum(s["latest_rev"] for s in segs_c) * scale) / consolidated_revenue
+            return 0.50 <= r_c <= 1.45
+
+        if _reconciles_ok(non_geo_parents):
+            raw_segs = non_geo_parents
+        elif _reconciles_ok(merged_collapsed):
+            raw_segs = merged_collapsed
+        elif len(non_geo_parents) >= 2:
+            raw_segs = non_geo_parents
+        else:
+            raw_segs = merged_collapsed
+        if len(raw_segs) < 2:
+            raw_segs = [v for v in parent_entries.values() if v["latest_rev"] > 0]
+        if len(raw_segs) < 2:
+            continue
+
+        sum_scaled = sum(s["latest_rev"] for s in raw_segs) * scale
+        recon_ratio = None
+        if consolidated_revenue and consolidated_revenue > 0 and sum_scaled > 0:
+            recon_ratio = sum_scaled / consolidated_revenue
+            if recon_ratio < 0.50 or recon_ratio > 1.45:
+                continue
+
+        sn_low = (short_name or hdr0).lower()
+        tbl_kind = (
+            "PRODUCT_DISAGGREGATION"
+            if ("product" in sn_low or "disaggregat" in sn_low or len(geo_child_agg) >= 2 and len(non_geo_parents) < 2)
+            else "REPORTABLE_SEGMENTS"
+        )
+        return _finalize_segment_result(
+            raw_segs,
+            tbl_kind,
+            latest_yr,
+            prior_yr,
+            scale,
+            recon_ratio,
+            source_label=f"SEC FilingSummary ({short_name or 'R-file'})",
+        )
+
+    return {"available": False, "reason": "No reconciled segment revenue rows found in R*.htm."}

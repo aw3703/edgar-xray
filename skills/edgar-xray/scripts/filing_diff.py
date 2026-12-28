@@ -461,12 +461,79 @@ def _extract_matching_sentences(text: str, pattern: re.Pattern[str], limit: int 
     return hits
 
 
+_GUIDANCE_RAISE_RE = re.compile(
+    r"\b(?:rais(?:e[ds]?|ing)|increas(?:e[ds]?|ing)|upgrad(?:e[ds]?|ing))\b.{0,70}?\b(?:full[- ]?year|fiscal|annual|revenue|eps|earnings|margin)?\s*(?:guidance|outlook|forecast)\b",
+    re.IGNORECASE,
+)
+_GUIDANCE_LOWER_RE = re.compile(
+    r"\b(?:lower(?:ed|ing|s)?|reduc(?:e[ds]?|ing)|cut(?:ting)?|trim(?:med|ming|s)?|withdraw(?:ing|n)?|withdrew|suspend(?:ed|ing)?)\b.{0,70}?\b(?:full[- ]?year|fiscal|annual|revenue|eps|earnings|margin)?\s*(?:guidance|outlook|forecast)\b",
+    re.IGNORECASE,
+)
+_GUIDANCE_REAFFIRM_RE = re.compile(
+    r"\b(?:reaffirm(?:ed|ing|s)?|maintain(?:ed|ing|s)?|reit(?:erat(?:ed|ing|es?)))\b.{0,70}?\b(?:guidance|outlook)\b",
+    re.IGNORECASE,
+)
+_GUIDANCE_REV_NUM_RE = re.compile(
+    r"\b(?:revenue|net\s+sales)\b.{0,90}?\$\s?\d[\d,.]*(?:\s*(?:to|-|–)\s*\$?\s?\d[\d,.]*)?\s*(?:billion|million)\b",
+    re.IGNORECASE,
+)
+_GUIDANCE_MARGIN_EPS_RE = re.compile(
+    r"\b(?:gross\s+margin|operating\s+margin|diluted\s+eps|non-gaap\s+eps|gaap\s+eps)\b.{0,80}?(?:\d{1,2}(?:\.\d+)?\s*%|\$\s?\d[\d,.]*)",
+    re.IGNORECASE,
+)
+
+
+def _extract_guidance_signals(text: str) -> dict:
+    """Extract directional guidance revisions and quantitative revenue/margin/EPS outlook mentions."""
+    raised: list[str] = []
+    lowered: list[str] = []
+    reaffirmed: list[str] = []
+    rev_snips: list[str] = []
+    margin_eps_snips: list[str] = []
+
+    for sent in _split_sentences(text, max_sentences=1400):
+        low = sent.lower()
+        if not any(k in low for k in ("guidance", "outlook", "expect", "forecast", "projected")):
+            continue
+        if _GUIDANCE_LOWER_RE.search(sent) and len(lowered) < 2:
+            lowered.append(sent)
+        elif _GUIDANCE_RAISE_RE.search(sent) and len(raised) < 2:
+            raised.append(sent)
+        elif _GUIDANCE_REAFFIRM_RE.search(sent) and len(reaffirmed) < 2:
+            reaffirmed.append(sent)
+        if _GUIDANCE_REV_NUM_RE.search(sent) and len(rev_snips) < 3:
+            rev_snips.append(sent)
+        if _GUIDANCE_MARGIN_EPS_RE.search(sent) and len(margin_eps_snips) < 3:
+            margin_eps_snips.append(sent)
+
+    if lowered and not raised:
+        direction = "LOWERED_OR_WITHDRAWN"
+    elif raised and not lowered:
+        direction = "RAISED"
+    elif raised and lowered:
+        direction = "MIXED_REVISED"
+    elif reaffirmed:
+        direction = "REAFFIRMED"
+    elif rev_snips or margin_eps_snips:
+        direction = "QUANTITATIVE_OUTLOOK_PROVIDED"
+    else:
+        direction = "UNSPECIFIED"
+
+    return {
+        "direction": direction,
+        "raised_snippets": raised,
+        "lowered_snippets": lowered,
+        "revenue_guidance_snippets": rev_snips,
+        "margin_or_eps_snippets": margin_eps_snips,
+    }
+
+
 def analyze_management_commentary(
     release_exhibits: list[dict],
     transcript_path: str | None,
     core_snapshot: dict,
 ) -> dict:
-    """Extract 8-K Item 2.02 Exhibit 99.x (multi-quarter) and optional transcript excerpts, paired with XBRL reality checks."""
+    """Extract 8-K Item 2.02 / 6-K Exhibit 99.x (multi-quarter) and optional transcript excerpts, paired with XBRL reality checks."""
     sources: list[str] = []
     seen_sources: set[str] = set()
     combined_chunks: list[str] = []
@@ -477,7 +544,7 @@ def analyze_management_commentary(
         if cleaned:
             fdate = ex.get("filing_date") or "N/A"
             fname = ex.get("filename") or "ex99"
-            src_lbl = f"SEC 8-K Item 2.02 Exhibit ({fname}, filed {fdate})"
+            src_lbl = f"SEC Filing Exhibit ({fname}, filed {fdate})"
             if src_lbl not in seen_sources:
                 seen_sources.add(src_lbl)
                 sources.append(src_lbl)
@@ -504,18 +571,20 @@ def analyze_management_commentary(
             "sources": [],
             "non_gaap_excerpts": [],
             "guidance_excerpts": [],
+            "guidance_signals": {"direction": "UNSPECIFIED", "raised_snippets": [], "lowered_snippets": [], "revenue_guidance_snippets": [], "margin_or_eps_snippets": []},
             "qa_excerpts": [],
             "nongaap_persistence": {"filings_checked": 0, "category_counts": {}, "persistent_categories": [], "persistent_nongaap_flag": False},
             "reality_cross_checks": [],
-            "reason": "No 8-K Item 2.02 earnings release exhibits or local --transcript file available.",
+            "reason": "No 8-K Item 2.02 / 6-K earnings release exhibits or local --transcript file available.",
         }
 
     merged = " ".join(combined_chunks)
     non_gaap_hits = _extract_matching_sentences(merged, _NON_GAAP_PAT, limit=6)
     guidance_hits = _extract_matching_sentences(merged, _GUIDANCE_PAT, limit=6)
+    guidance_signals = _extract_guidance_signals(merged)
     qa_hits = _extract_matching_sentences(merged, _QA_TENSION_PAT, limit=5) if transcript_provided else []
 
-    # Multi-quarter Non-GAAP Exclusion Persistence across 8-K releases
+    # Multi-quarter Non-GAAP Exclusion Persistence across 8-K / 6-K releases
     cat_counts: dict[str, int] = {k: 0 for k, _, _ in _EXCLUSION_PATTERNS}
     cat_labels = {k: lbl for k, lbl, _ in _EXCLUSION_PATTERNS}
     for _fkey, ftxt in filing_texts.items():
@@ -545,6 +614,14 @@ def analyze_management_commentary(
     inv_fg = core_snapshot.get("modern_inv_fg_yoy")
 
     checks: list[str] = []
+    if guidance_signals["direction"] == "LOWERED_OR_WITHDRAWN":
+        checks.append(
+            "Forward Guidance Cut / Withdrawn: Earnings release explicitly lowered or withdrew forward outlook targets."
+        )
+    elif guidance_signals["direction"] == "RAISED":
+        checks.append(
+            "Forward Guidance Raised: Management raised forward revenue/earnings outlook in latest SEC filing."
+        )
     if nongaap_persistence["persistent_nongaap_flag"]:
         checks.append(
             f"Persistent Non-GAAP Exclusion Alert: {', '.join(persistent_labels)} excluded across multiple ({len(filing_texts)}) consecutive 8-K Item 2.02 earnings releases — treat as recurring operating expenses rather than one-time items."
@@ -578,6 +655,7 @@ def analyze_management_commentary(
         "sources": sources,
         "non_gaap_excerpts": non_gaap_hits,
         "guidance_excerpts": guidance_hits,
+        "guidance_signals": guidance_signals,
         "qa_excerpts": qa_hits,
         "nongaap_persistence": nongaap_persistence,
         "reality_cross_checks": checks,

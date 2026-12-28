@@ -376,9 +376,15 @@ def build_interrogation_dossier_with_map(
     sec_a.append("\n## A. Deterministic XBRL, Intangible Capital, Sector, Real-Options & Governance Digest")
     if val.get("available"):
         g_imp = _pct_s(val.get("g_implied"), 2)
+        cons = val.get("street_consensus") or {}
+        cons_str = (
+            f" | Street Consensus `${cons['consensus_eps']:,.2f}/sh` (`{_mult_s(cons.get('consensus_pe'), 1)}` Fwd P/E, `{_pct_s(cons.get('consensus_vs_audited_ni_pct'))}` vs audited)"
+            if cons.get("available")
+            else ""
+        )
         sec_a.append(
             emit_e(
-                f"**Valuation**: Price `{_ps_s(val.get('price'))}` | MktCap `{_money_s(val.get('market_cap'))}` | `P/E = {_mult_s(val.get('p_e'), 1)}` | `V_no_growth = {_ps_sh_s(val.get('v_no_growth_per_share'))}` | `Spec% = {_pct_s(val.get('speculation_weight_pct'))}` | `g_implied = {g_imp}`"
+                f"**Valuation**: Price `{_ps_s(val.get('price'))}` | MktCap `{_money_s(val.get('market_cap'))}` | `P/E = {_mult_s(val.get('p_e'), 1)}` | `V_no_growth = {_ps_sh_s(val.get('v_no_growth_per_share'))}` | `Spec% = {_pct_s(val.get('speculation_weight_pct'))}` | `g_implied = {g_imp}`{cons_str}"
             )
         )
     sec_a.append(
@@ -623,6 +629,9 @@ def build_interrogation_dossier_with_map(
                     f"**Multi-Quarter Non-GAAP Persistence ({ng_pers.get('filings_checked', 0)} releases)**: Recurring exclusions -> {p_cats}"
                 )
             )
+        gsig = commentary_res.get("guidance_signals") or {}
+        if gsig.get("direction") and gsig["direction"] != "UNSPECIFIED":
+            sec_c.append(emit_m(f"**Forward Guidance Direction**: `{gsig['direction']}`"))
         for rc in commentary_res.get("reality_cross_checks", []):
             sec_c.append(emit_m(f"**Reality Check**: {rc}"))
         for s in commentary_res.get("non_gaap_excerpts", [])[:4]:

@@ -22,6 +22,7 @@ from edgar_client import (
     extract_company_metadata,
     extract_sec_events,
     fetch_company_facts,
+    fetch_cover_page_multiclass_shares,
     fetch_market_quote,
     fetch_submissions,
     filter_company_facts_as_of,
@@ -434,6 +435,7 @@ def compute_valuation_anchor(
     prior_rec: dict | None = None,
     prior_ref: ReformulatedYear | None = None,
     quote_splits: list[dict] | None = None,
+    consensus_eps: float | None = None,
 ) -> dict:
     """Compute No-Growth Anchor, Implied Residual Earnings Growth, and CAPM-free r(g) curve."""
     if latest_shares and latest_shares.get("stale_shares_rejected"):
@@ -752,6 +754,30 @@ def compute_valuation_anchor(
     else:
         enterprise_quadrant = "Unlevered High-Speculation Enterprise Growth (Low Ent E/P, Low NOA/P_NOA)"
 
+    street_consensus: dict = {"available": False}
+    if consensus_eps is not None and consensus_eps > 0 and shares_out > 0:
+        cons_fwd_ni = float(consensus_eps) * shares_out
+        cons_pe = _safe_div(price, float(consensus_eps))
+        cons_vs_aud = (
+            _safe_div(cons_fwd_ni - e1, abs(e1))
+            if abs(e1) > 1e-6
+            else None
+        )
+        cons_re1 = cons_fwd_ni - required_return_eq * b0
+        cons_g_imp = (
+            required_return_eq - (cons_re1 / (market_cap - b0))
+            if (b0 > 0 and market_cap > b0 and cons_re1 > 0)
+            else None
+        )
+        street_consensus = {
+            "available": True,
+            "consensus_eps": float(consensus_eps),
+            "consensus_forward_ni": cons_fwd_ni,
+            "consensus_pe": cons_pe,
+            "consensus_vs_audited_ni_pct": cons_vs_aud,
+            "consensus_g_implied": cons_g_imp,
+        }
+
     return {
         "available": True,
         "price": price,
@@ -812,6 +838,7 @@ def compute_valuation_anchor(
         "r_curve": r_curve,
         "quadrant": quadrant,
         "core_normalized": core_norm_val,
+        "street_consensus": street_consensus,
     }
 
 
@@ -1694,6 +1721,63 @@ def compute_intangible_capital_adjustment(
     }
 
 
+def maybe_enrich_multiclass_shares(
+    extracted: dict,
+    submissions: dict,
+    metadata: dict,
+    as_of_date: str | None = None,
+    always_check_r1: bool = False,
+    use_cache: bool = True,
+    cache_dir: Path | None = DEFAULT_CACHE_DIR,
+) -> tuple[dict | None, str | None]:
+    """Recover dimensional multi-class share counts from SEC R1.htm when companyfacts omits or splits classes."""
+    latest_sh = extracted.get("latest_shares")
+    currency_warning = extracted.get("currency_warning")
+    stale_or_missing = bool(latest_sh is None or latest_sh.get("stale_shares_rejected"))
+    if metadata.get("is_foreign_20f"):
+        return latest_sh, currency_warning
+    if not (stale_or_missing or always_check_r1):
+        return latest_sh, currency_warning
+
+    try:
+        r1_sh = fetch_cover_page_multiclass_shares(
+            submissions,
+            metadata["cik_int"],
+            metadata["ticker"],
+            cik10=metadata.get("cik10", ""),
+            as_of_date=as_of_date,
+            use_cache=use_cache,
+            cache_dir=cache_dir,
+        )
+    except Exception:
+        r1_sh = None
+    if not r1_sh or not r1_sh.get("val"):
+        return latest_sh, currency_warning
+
+    cur_val = float(latest_sh["val"]) if (latest_sh and latest_sh.get("val")) else None
+    cur_filed = str((latest_sh or {}).get("filed") or "")[:10]
+    r1_filed = str(r1_sh.get("filed") or "")[:10]
+    should_use = bool(
+        stale_or_missing
+        or (
+            r1_sh.get("multiclass_recovered")
+            and cur_val
+            and float(r1_sh["val"]) > 1.15 * cur_val
+            and (not cur_filed or r1_filed >= cur_filed)
+        )
+    )
+    if not should_use:
+        return latest_sh, currency_warning
+
+    if stale_or_missing and currency_warning and "Stale/dimensional share count rejected" in currency_warning:
+        currency_warning = None
+    if r1_sh.get("multiclass_recovered") and r1_sh.get("parity_note"):
+        cls_desc = ", ".join(f"{k}={v/1e6:,.2f}M" if v >= 1e6 else f"{k}={v:,.0f}" for k, v in (r1_sh.get("classes") or {}).items())
+        note = f"Multi-class shares recovered from SEC R1.htm ({cls_desc}; {r1_sh['parity_note']})."
+        currency_warning = f"{currency_warning} {note}".strip() if currency_warning else note
+    return r1_sh, currency_warning
+
+
 def analyze_ticker(
     ticker: str,
     price_override: float | None = None,
@@ -1702,6 +1786,7 @@ def analyze_ticker(
     gdp_growth: float = 0.04,
     risk_free_rate: float = 0.043,
     forward_ni: float | None = None,
+    consensus_eps: float | None = None,
     years: int = 6,
     use_ttm: bool = False,
     ads_ratio: float = 1.0,
@@ -1754,6 +1839,18 @@ def analyze_ticker(
     if not annual:
         raise ValueError(f"No annual 10-K/20-F XBRL records found for {metadata['ticker']} (CIK {metadata['cik10']}).")
 
+    resolved_shares, resolved_cur_warn = maybe_enrich_multiclass_shares(
+        extracted,
+        submissions,
+        metadata,
+        as_of_date=as_of_date,
+        always_check_r1=True,
+        use_cache=use_cache,
+        cache_dir=cache_dir,
+    )
+    extracted["latest_shares"] = resolved_shares
+    extracted["currency_warning"] = resolved_cur_warn
+
     pos_revs = [r["revenue"] for r in annual if r.get("revenue") and r["revenue"] > 0]
     hist_rev_cagr = (
         (pos_revs[-1] / pos_revs[0]) ** (1.0 / (len(pos_revs) - 1)) - 1.0
@@ -1783,6 +1880,7 @@ def analyze_ticker(
         prior_rec=annual[-2] if len(annual) >= 2 else None,
         prior_ref=ref_rows[-2] if len(ref_rows) >= 2 else None,
         quote_splits=quote.get("splits_up_to_cutoff"),
+        consensus_eps=consensus_eps,
     )
     forensic = compute_forensic_screen(
         annual,
@@ -1913,6 +2011,11 @@ def format_markdown_report(res: dict) -> str:
             cn = val["core_normalized"]
             lines.append(
                 f"- **Core-Normalized Valuation ({cn['reason']})**: `Core Norm. NI = {_fmt_money(cn['core_normalized_ni'])}` -> **`P/E_norm = {_fmt_mult(cn['p_e_normalized'])}`**, `V_no_growth_norm = {_fmt_ps_sh(cn['v_no_growth_per_share_normalized'])}`, `g_implied_norm = {_fmt_pct(cn['g_implied_normalized'], 2)}`"
+            )
+        cons = val.get("street_consensus") or {}
+        if cons.get("available"):
+            lines.append(
+                f"- **User-Supplied Street Consensus (`${cons['consensus_eps']:,.2f}/sh`)**: `Consensus Fwd NI = {_fmt_money(cons['consensus_forward_ni'])}` (`{_fmt_pct(cons.get('consensus_vs_audited_ni_pct'))}` vs E_1) | `Consensus P/E = {_fmt_mult(cons.get('consensus_pe'))}` | `Consensus g_implied = {_fmt_pct(cons.get('consensus_g_implied'), 2)}`"
             )
         bench_parts: list[str] = []
         if val.get("v_gdp") is not None:
@@ -2188,6 +2291,7 @@ def main() -> int:
     parser.add_argument("--gdp-growth", type=float, default=0.04, help="Long-run GDP benchmark (default 0.04)")
     parser.add_argument("--risk-free-rate", type=float, default=0.043, help="Risk-free benchmark r_f for V_risky (default 0.043)")
     parser.add_argument("--forward-ni", type=float, default=None, help="Override Year-1 expected Net Income (USD)")
+    parser.add_argument("--consensus-eps", type=float, default=None, help="Optional Street consensus FY1 EPS ($) for expectation comparison")
     parser.add_argument("--use-ttm", action="store_true", help="Anchor valuation E_1 on latest 10-Q TTM Net Income")
     parser.add_argument("--ads-ratio", type=float, default=1.0, help="Ordinary shares per ADS (e.g. 8 for BABA 20-F)")
     parser.add_argument("--years", type=int, default=6, help="Historical fiscal years to extract (default 6)")
@@ -2206,6 +2310,7 @@ def main() -> int:
         gdp_growth=args.gdp_growth,
         risk_free_rate=args.risk_free_rate,
         forward_ni=args.forward_ni,
+        consensus_eps=args.consensus_eps,
         years=args.years,
         use_ttm=args.use_ttm,
         ads_ratio=args.ads_ratio,

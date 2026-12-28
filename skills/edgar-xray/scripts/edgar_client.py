@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import date, datetime, timedelta, timezone
 import hashlib
+import html
 import json
 import math
 import os
@@ -17,7 +18,7 @@ import urllib.request
 import xml.etree.ElementTree as ET
 
 
-DEFAULT_USER_AGENT = "EdgarXRay/3.5 (contact@edgar-xray.local)"
+DEFAULT_USER_AGENT = "EdgarXRay/4.0 (contact@edgar-xray.local)"
 DEFAULT_CACHE_DIR = Path.home() / ".cache" / "edgar-xray"
 
 ANNUAL_FORMS = {"10-K", "10-K/A", "20-F", "20-F/A"}
@@ -329,6 +330,33 @@ def fetch_company_facts(
     )
 
 
+def _fetch_yahoo_chart_json(
+    path_and_query: str,
+    cache_dir: Path | None = DEFAULT_CACHE_DIR,
+    ttl_seconds: int = 300,
+    use_cache: bool = True,
+) -> dict:
+    """Fetch Yahoo Finance /v8/finance/chart payload with automatic query1 -> query2 failover."""
+    hdr = {"User-Agent": "Mozilla/5.0"}
+    last_exc: Exception | None = None
+    for host in ("https://query1.finance.yahoo.com", "https://query2.finance.yahoo.com"):
+        try:
+            return _http_get_json(
+                f"{host}{path_and_query}",
+                headers=hdr,
+                cache_dir=cache_dir,
+                ttl_seconds=ttl_seconds,
+                use_cache=use_cache,
+                is_sec=False,
+            )
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            last_exc = exc
+            continue
+    if last_exc is not None:
+        raise last_exc
+    raise RuntimeError("Yahoo Finance chart fetch failed across both query1 and query2 hosts.")
+
+
 def fetch_market_quote(
     ticker: str,
     use_cache: bool = True,
@@ -344,18 +372,16 @@ def fetch_market_quote(
         p1 = int(datetime.combine(as_of_dt - timedelta(days=190), datetime.min.time(), tzinfo=timezone.utc).timestamp())
         p2_dt = max(as_of_dt + timedelta(days=1), date.today() + timedelta(days=1))
         p2 = int(datetime.combine(p2_dt, datetime.min.time(), tzinfo=timezone.utc).timestamp())
-        url = f"https://query1.finance.yahoo.com/v8/finance/chart/{sym}?period1={p1}&period2={p2}&interval=1d&events=splits"
+        path_q = f"/v8/finance/chart/{sym}?period1={p1}&period2={p2}&interval=1d&events=splits"
         cache_ttl = 86400
     else:
-        url = f"https://query1.finance.yahoo.com/v8/finance/chart/{sym}?range=6mo&interval=1d&events=splits"
+        path_q = f"/v8/finance/chart/{sym}?range=6mo&interval=1d&events=splits"
         cache_ttl = 300
-    data = _http_get_json(
-        url,
-        headers={"User-Agent": "Mozilla/5.0"},
+    data = _fetch_yahoo_chart_json(
+        path_q,
         cache_dir=cache_dir,
         ttl_seconds=cache_ttl,
         use_cache=use_cache,
-        is_sec=False,
     )
     results = data.get("chart", {}).get("result") or []
     if not results:
@@ -570,18 +596,16 @@ def fetch_dated_log_returns(
     if as_of_dt is not None:
         p1 = int(datetime.combine(as_of_dt - timedelta(days=190), datetime.min.time(), tzinfo=timezone.utc).timestamp())
         p2 = int(datetime.combine(as_of_dt + timedelta(days=1), datetime.min.time(), tzinfo=timezone.utc).timestamp())
-        url = f"https://query1.finance.yahoo.com/v8/finance/chart/{sym}?period1={p1}&period2={p2}&interval=1d"
+        path_q = f"/v8/finance/chart/{sym}?period1={p1}&period2={p2}&interval=1d"
         ttl_s = 86400
     else:
-        url = f"https://query1.finance.yahoo.com/v8/finance/chart/{sym}?range=6mo&interval=1d"
+        path_q = f"/v8/finance/chart/{sym}?range=6mo&interval=1d"
         ttl_s = 300
-    data = _http_get_json(
-        url,
-        headers={"User-Agent": "Mozilla/5.0"},
+    data = _fetch_yahoo_chart_json(
+        path_q,
         cache_dir=cache_dir,
         ttl_seconds=ttl_s,
         use_cache=use_cache,
-        is_sec=False,
     )
     results = data.get("chart", {}).get("result") or []
     if not results:
@@ -2124,6 +2148,7 @@ def extract_sec_events(submissions: dict, lookback_days: int = 1095, as_of_date:
     recent_proxy_filings: list[dict] = []
     _recent_annual_dates: list[date] = []
     recent_earnings_8ks: list[dict] = []
+    recent_foreign_6ks: list[dict] = []
     has_seasoned_history = False
     s1_dates: list[date] = []
     b4_dates: list[date] = []
@@ -2245,6 +2270,15 @@ def extract_sec_events(submissions: dict, lookback_days: int = 1095, as_of_date:
                             "primary_document": doc,
                         }
                     )
+        elif f_upper == "6-K" and len(recent_foreign_6ks) < 6 and doc:
+            recent_foreign_6ks.append(
+                {
+                    "form": f_upper,
+                    "filing_date": fdate,
+                    "accession": acc,
+                    "primary_document": doc,
+                }
+            )
         elif f_upper in {"S-3", "S-3ASR", "424B5"}:
             shelf_offerings.append({"date": fdate, "form": f_upper, "accession": acc})
         elif f_upper in {"CORRESP", "UPLOAD"}:
@@ -2291,6 +2325,7 @@ def extract_sec_events(submissions: dict, lookback_days: int = 1095, as_of_date:
         "recent_annual_filings": recent_annual_filings,
         "recent_proxy_filings": recent_proxy_filings,
         "recent_earnings_8ks": recent_earnings_8ks,
+        "recent_foreign_6ks": recent_foreign_6ks,
         "ipo_lockup": ipo_lockup,
         "ownership_alt_events": ownership_alt_events,
     }
@@ -2602,3 +2637,292 @@ def fetch_recent_form4_transactions(
         "top_sells": sorted(sells, key=lambda x: x["usd_value"], reverse=True)[:8],
         "top_buys": sorted(buys, key=lambda x: x["usd_value"], reverse=True)[:5],
     }
+
+
+def _strip_r1_html_cell(cell_html: str) -> str:
+    txt = html.unescape(re.sub(r"<[^>]+>", " ", cell_html))
+    return re.sub(r"\s+", " ", txt.replace("\xa0", " ").replace("\u200b", " ")).strip()
+
+
+def parse_r1_multiclass_shares(
+    r1_html: str,
+    ticker: str = "",
+    cik10: str = "",
+    form: str = "",
+    filed_date: str = "",
+    period_end: str = "",
+) -> dict | None:
+    """Parse SEC R1.htm cover-page table to recover dimensional multi-class common shares & parity totals."""
+    if not r1_html:
+        return None
+    tables = re.findall(r"<table\b[^>]*>(.*?)</table>", r1_html, re.IGNORECASE | re.DOTALL)
+    if not tables:
+        return None
+
+    class_shares: dict[str, float] = {}
+
+    for tbl_html in tables:
+        scale = 1.0
+        cur_class: str | None = None
+        skip_class = False
+        rows_raw = re.findall(r"<tr\b[^>]*>(.*?)</tr>", tbl_html, re.IGNORECASE | re.DOTALL)
+        for tr_html in rows_raw:
+            cells = [
+                _strip_r1_html_cell(c)
+                for c in re.findall(r"<t[dh]\b[^>]*>(.*?)</t[dh]>", tr_html, re.IGNORECASE | re.DOTALL)
+            ]
+            cells = [c for c in cells if c]
+            if not cells:
+                continue
+            first = cells[0]
+            if first.startswith("- Definition") or len(first) > 160:
+                continue
+            joined_low = " ".join(cells).lower()
+            if "shares" in joined_low and ("document" in joined_low or "cover page" in joined_low or "entity information" in joined_low):
+                if "in millions" in joined_low:
+                    scale = 1_000_000.0
+                elif "in thousands" in joined_low:
+                    scale = 1_000.0
+                else:
+                    scale = 1.0
+                continue
+
+            if len(cells) == 1 or (len(cells) >= 2 and all(not re.search(r"\d", c) for c in cells[1:])):
+                if any(bad in joined_low for bad in ("preferred", "depositary", "senior note", "warrant", "debenture")):
+                    skip_class = True
+                    cur_class = None
+                    continue
+                m_cls = re.search(
+                    r"\b(?:common\s+class|class)\s+([a-z])\b|\b([a-z])\s+class\b",
+                    first,
+                    re.IGNORECASE,
+                )
+                if m_cls:
+                    ltr = (m_cls.group(1) or m_cls.group(2) or "").upper()
+                    if ltr in {"A", "B", "C", "V"}:
+                        cur_class = f"Class {ltr}"
+                        skip_class = False
+                        continue
+                if "ordinary shares" in joined_low:
+                    cur_class = "Ordinary"
+                    skip_class = False
+                    continue
+
+            if not skip_class and re.search(r"entity\s+common\s+stock,?\s*shares\s+outstanding", first, re.IGNORECASE):
+                num_val = None
+                for tok in cells[1:]:
+                    cleaned_tok = tok.replace(",", "").strip()
+                    if re.fullmatch(r"\d+(?:\.\d+)?", cleaned_tok):
+                        val_f = float(cleaned_tok)
+                        if val_f > 0:
+                            num_val = val_f * scale
+                            break
+                if num_val is not None:
+                    key = cur_class or "Common"
+                    if key not in class_shares:
+                        class_shares[key] = num_val
+
+    if not class_shares:
+        return None
+
+    tk_up = (ticker or "").strip().upper()
+    is_brk = cik10 == "0001067983" or tk_up in {"BRK-B", "BRK.B", "BRK-A", "BRK.A"}
+    basis = "1:1 economic share sum across classes"
+    if is_brk and "Class A" in class_shares and "Class B" in class_shares:
+        if tk_up in {"BRK-A", "BRK.A"}:
+            total_equiv = class_shares["Class A"] + (class_shares["Class B"] / 1500.0)
+            basis = "BRK Class-A equivalent (1,500 Class B = 1 Class A)"
+        else:
+            total_equiv = (class_shares["Class A"] * 1500.0) + class_shares["Class B"]
+            basis = "BRK Class-B equivalent (1 Class A = 1,500 Class B)"
+    else:
+        total_equiv = sum(class_shares.values())
+
+    n_cls = len(class_shares)
+    return {
+        "val": total_equiv,
+        "end": period_end,
+        "filed": filed_date,
+        "source": f"sec:R1.htm ({form or 'filing'}, {n_cls} class{'es' if n_cls != 1 else ''})",
+        "classes": class_shares,
+        "multiclass_recovered": n_cls >= 2,
+        "parity_note": basis,
+        "shares_warning": None,
+    }
+
+
+def fetch_cover_page_multiclass_shares(
+    submissions: dict,
+    cik_int: int,
+    ticker: str,
+    cik10: str = "",
+    as_of_date: str | None = None,
+    use_cache: bool = True,
+    cache_dir: Path | None = DEFAULT_CACHE_DIR,
+) -> dict | None:
+    """Fetch R1.htm from the latest 10-Q/10-K/20-F (<= as_of_date) to recover multi-class share counts."""
+    rec = (submissions.get("filings") or {}).get("recent") or {}
+    forms = rec.get("form") or []
+    dates = rec.get("filingDate") or []
+    accs = rec.get("accessionNumber") or []
+    rep_dates = rec.get("reportDate") or []
+    cutoff = _parse_iso_date(as_of_date) if as_of_date else None
+
+    tried = 0
+    for idx, (form, fdate, acc) in enumerate(zip(forms, dates, accs)):
+        if tried >= 2:
+            break
+        f_up = str(form).upper()
+        if f_up not in QUARTERLY_OR_ANNUAL_FORMS:
+            continue
+        f_dt = _parse_iso_date(fdate)
+        if cutoff is not None and (f_dt is None or f_dt > cutoff):
+            continue
+        if not acc:
+            continue
+        tried += 1
+        try:
+            r1_html = fetch_filing_text(cik_int, acc, "R1.htm", use_cache=use_cache, cache_dir=cache_dir)
+        except Exception:
+            continue
+        p_end = str(rep_dates[idx]) if idx < len(rep_dates) and rep_dates[idx] else fdate
+        parsed = parse_r1_multiclass_shares(
+            r1_html, ticker=ticker, cik10=cik10, form=f_up, filed_date=fdate, period_end=p_end
+        )
+        if parsed and parsed.get("val"):
+            return parsed
+    return None
+
+
+def fetch_filing_summary_segment_reports(
+    cik_int: int,
+    filing_meta: dict,
+    max_reports: int = 3,
+    use_cache: bool = True,
+    cache_dir: Path | None = DEFAULT_CACHE_DIR,
+) -> list[dict]:
+    """Discover and fetch structured SEC FilingSummary.xml segment/revenue R*.htm detail tables."""
+    acc = (filing_meta or {}).get("accession")
+    if not acc:
+        return []
+    try:
+        fs_xml = fetch_filing_text(cik_int, acc, "FilingSummary.xml", use_cache=use_cache, cache_dir=cache_dir)
+        root = ET.fromstring(fs_xml)
+    except Exception:
+        return []
+
+    scored: list[tuple[int, str, str]] = []
+    for rep in root.findall(".//Report"):
+        sn = (rep.findtext("ShortName") or "").strip()
+        hf = (rep.findtext("HtmlFileName") or "").strip()
+        if not sn or not hf:
+            continue
+        low = sn.lower()
+        if not re.search(r"segment|disaggregat|revenue.*product|product.*revenue", low):
+            continue
+        if any(
+            skip in low
+            for skip in (
+                "(tables)",
+                "narrative",
+                "property and equipment",
+                "long-lived assets",
+                "depreciation",
+                "goodwill",
+                "adjusted ebita",
+                "geographic area",
+                "geographical area",
+                "revenue by geographic",
+                "insurance premiums",
+            )
+        ):
+            continue
+        if ("segment" in low or "disaggregat" in low) and ("detail" in low) and ("revenue" in low or "schedule of segment" in low):
+            prio = 0
+        elif "disaggregat" in low and ("product" in low or "segment" in low):
+            prio = 1
+        elif "reconciliations of revenues" in low or ("segment" in low and "detail" in low):
+            prio = 2
+        else:
+            prio = 3
+        scored.append((prio, hf, sn))
+
+    scored.sort(key=lambda x: (x[0], x[1]))
+    out: list[dict] = []
+    for _prio, hf, sn in scored[:max_reports]:
+        try:
+            raw_html = fetch_filing_text(cik_int, acc, hf, use_cache=use_cache, cache_dir=cache_dir)
+            out.append({"html_file": hf, "short_name": sn, "raw_html": raw_html})
+        except Exception:
+            continue
+    return out
+
+
+def fetch_foreign_6k_earnings_exhibits(
+    cik_int: int,
+    foreign_6ks: list[dict],
+    max_releases: int = 3,
+    use_cache: bool = True,
+    cache_dir: Path | None = DEFAULT_CACHE_DIR,
+) -> list[dict]:
+    """Fetch earnings press-release HTML exhibits from foreign 20-F issuer 6-K filings."""
+    results: list[dict] = []
+    ex99_pat = re.compile(r"(?:ex|exhibit|er)?[-_.]?99[-_.]?[12]", re.IGNORECASE)
+    release_pat = re.compile(r"press|earnings|release|quarter|interim|results", re.IGNORECASE)
+    r_report_pat = re.compile(r"^r\d+\.htm", re.IGNORECASE)
+
+    for fmeta in foreign_6ks or []:
+        if len(results) >= max_releases:
+            break
+        acc = fmeta.get("accession")
+        if not acc:
+            continue
+        try:
+            items = fetch_filing_index(cik_int, acc, use_cache=use_cache, cache_dir=cache_dir)
+        except Exception:
+            continue
+        primary_doc = str(fmeta.get("primary_document") or "").split("/")[-1].lower()
+        cands: list[tuple[int, int, str]] = []
+        for it in items:
+            name = str(it.get("name") or "")
+            low = name.lower()
+            if not low.endswith((".htm", ".html")) or "index" in low or r_report_pat.match(low):
+                continue
+            try:
+                sz = int(str(it.get("size") or "0") or "0")
+            except ValueError:
+                sz = 0
+            if sz > 3_500_000:
+                continue
+            if ex99_pat.search(low):
+                rank = 0
+            elif release_pat.search(low) and low != primary_doc:
+                rank = 1
+            elif low == primary_doc:
+                rank = 2
+            else:
+                rank = 3
+            cands.append((rank, -sz, name))
+        cands.sort()
+        for _rk, _nsz, fname in cands[:2]:
+            try:
+                raw_html = fetch_filing_text(cik_int, acc, fname, use_cache=use_cache, cache_dir=cache_dir)
+            except Exception:
+                continue
+            plain = re.sub(r"\s+", " ", html.unescape(re.sub(r"<[^>]+>", " ", raw_html))).lower()
+            is_earnings = bool(
+                re.search(r"(?:quarter\s+ended|three\s+months\s+ended|six\s+months\s+ended|fiscal\s+year)", plain)
+                and re.search(r"\brevenues?\b", plain)
+                and re.search(r"(?:net\s+income|operating\s+income|ebitda|ebita|non-gaap)", plain)
+            )
+            if is_earnings:
+                results.append(
+                    {
+                        "filename": fname,
+                        "filing_date": fmeta.get("filing_date"),
+                        "accession": acc,
+                        "raw_html": raw_html,
+                    }
+                )
+                break
+    return results

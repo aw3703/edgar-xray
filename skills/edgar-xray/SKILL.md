@@ -36,7 +36,8 @@ Useful flags:
 - `--cik CIK`: resolve delisted or acquired issuers directly by SEC CIK.
 - `--as-of YYYY-MM-DD`: point-in-time historical cutoff filtering `companyfacts` (`filed` & `end <= as_of`), SEC submissions, Form 4 transactions, and Yahoo Finance price bars to zero lookahead bias (supported on both `value_engine.py` and `xray_engine.py`).
 - `--no-quote`: run purely on SEC EDGAR filings.
-- `--required-return 0.09` / `--enterprise-return 0.08` / `--risk-free-rate 0.043` / `--forward-ni FLOAT`.
+- `--required-return 0.09` / `--enterprise-return 0.08` / `--risk-free-rate 0.043` / `--forward-ni FLOAT` / `--consensus-eps FLOAT`.
+- Automatically recovers multi-class share counts from `SEC R1.htm` (including Berkshire Hathaway `1,500:1` Class-B parity and dual-class tech issuers).
 
 ### 2. Full Institutional X-Ray + Real Public Alt-Data (`xray_engine.py`)
 ```bash
@@ -44,8 +45,9 @@ python3 <skill_dir>/scripts/xray_engine.py TICKER --alt-data
 ```
 Additional flags:
 - `--use-ttm`: anchor `E_1` AND 5-year Scenario Lattice pro-formas on latest `10-Q` Trailing Twelve Months performance.
-- `--diff-10k`: slice 9 high-risk 10-K/20-F sections (including signature-bounded Critical Audit Matters & Predecessor Re-Audits) across 2 consecutive fiscal years, parse ASC 280 Business Segment & Product Disaggregation tables (`table_parser.py`), extract customer & China/Taiwan concentration, audit the latest `DEF 14A` proxy statement (`--proxy-audit`, including Summary Compensation Table CEO Pay-for-Non-Performance checks), compare `Exhibit 21` (or foreign `20-F Exhibit 8.1`) subsidiary/offshore schedules, score Disclosure Quality & Governance (Gunning Fog drift, XBRL tags, ASC 606 Principal-vs-Agent, Principal RPT, Poison Pills, SEC Item 408(a)), and scan up to 3 `8-K Item 2.02` releases for multi-quarter Non-GAAP exclusion persistence (`--transcript PATH` also compares local call notes).
-- `--proxy-audit` / `--as-of YYYY-MM-DD`: audit `DEF 14A` independently (`share pledging status`, `Summary Compensation Table CEO total/YoY/equity%`, `Pay-for-Non-Performance Divergence`, `dual-class`/`staggered`/`tax-gross-up`, `Non-GAAP bonus`, `Say-on-Pay`, `CEO Pay Ratio`, `Item 404 RPT`), or run full historical backtests at any past cutoff date (`pit_validator.py` automates zero-lookahead validation + optional forward return calibration).
+- `--diff-10k`: slice 9 high-risk 10-K/20-F sections across 2 consecutive fiscal years, parse ASC 280 Business Segment & Product Disaggregation tables (`table_parser.py` + structured SEC `FilingSummary.xml` `R*.htm` schedules including dual-currency `20-F`), extract customer & China/Taiwan concentration, audit `DEF 14A` proxies (`--proxy-audit`), compare `Exhibit 21` / `Exhibit 8.1`, score Disclosure Quality, and extract directional/quantitative guidance + Non-GAAP persistence across `8-K Item 2.02` AND foreign `6-K` earnings releases (`--transcript PATH` also compares call notes).
+- `--proxy-audit` / `--as-of YYYY-MM-DD`: audit `DEF 14A` independently, or run split-adjusted zero-lookahead historical backtests (`pit_validator.py --preset institutional20` or `--cases-file` computes Spearman Rank IC, `p-values`, and Tercile/Quintile spreads net of `$10M` impact).
+- `--consensus-eps FLOAT` / `--short-interest-pct FLOAT` / `--borrow-fee-bps FLOAT`: optionally integrate paid consensus EPS expectations and prime-broker short interest / borrow-fee carry alongside free official SEC Fails-to-Deliver (`FTD`) + Nasdaq Reg SHO Threshold data (`--alt-data`).
 - `--option-pv-b FLOAT` / `--option-capex-b FLOAT` / `--option-years 5.0` / `--option-vol 0.50` / `--option-prob 1.0`: parameterize unrecorded Black-Scholes / rNPV real-option boundaries alongside automatic break-even revenue/NI hurdles.
 - `--dossier` / `--blind-mode` / `--dossier-out PATH`: build a bounded Forensic Interrogation Dossier tagged with Atomic Provenance IDs (`[E#]`, `[D#]`, `[M#]`, automatically enabling `--diff-10k`) grounded in [interrogation-protocol.md](./references/interrogation-protocol.md). Pass `--blind-mode` to redact ticker, company name, CIK, and insider names to eliminate model memorization bias (`--llm-audit` runs unattended via OpenAI-compatible `OPENAI_API_KEY` and unmasks results post-audit).
 - `--peers T1,T2,T3`: override automatic industry peer basket.

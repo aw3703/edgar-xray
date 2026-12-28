@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import date, timedelta
 import hashlib
+import io
 import json
 from pathlib import Path
 import re
@@ -11,8 +12,14 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import zipfile
 
-from edgar_client import DEFAULT_CACHE_DIR, fetch_live_risk_free_rate
+from edgar_client import (
+    DEFAULT_CACHE_DIR,
+    _http_get_bytes,
+    fetch_live_risk_free_rate,
+    get_sec_user_agent,
+)
 
 
 AMBIGUOUS_SINGLE_WORDS = {
@@ -112,12 +119,28 @@ def _alt_http_json(
         if cache_file.exists() and (time.time() - cache_file.stat().st_mtime) <= ttl_seconds:
             return json.loads(cache_file.read_bytes().decode("utf-8"))
 
-    hdr = {"User-Agent": "EdgarXRay/3.5 (https://github.com/aw3703/edgar-xray)"}
+    hdr = {"User-Agent": "EdgarXRay/4.0 (https://github.com/aw3703/edgar-xray)"}
     if headers:
         hdr.update(headers)
     req = urllib.request.Request(url, data=data, headers=hdr)
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        raw = resp.read()
+    raw: bytes | None = None
+    for attempt in range(2):
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                raw = resp.read()
+            break
+        except urllib.error.HTTPError as exc:
+            if exc.code in {429, 500, 502, 503, 504} and attempt == 0:
+                time.sleep(0.6)
+                continue
+            raise
+        except (urllib.error.URLError, TimeoutError, OSError):
+            if attempt == 0:
+                time.sleep(0.6)
+                continue
+            raise
+    if raw is None:
+        raise RuntimeError(f"Empty response from {url}")
 
     if use_cache and cache_file is not None:
         try:
@@ -545,7 +568,7 @@ def fetch_hn_developer_mindshare(
     t_90 = now_day - 90 * 86400
     t_180 = now_day - 180 * 86400
 
-    base = "https://hn.algolia.com/api/v1/search_by_date?"
+    base = "https://hn.algolia.com/api/v1/search?"
     u_recent = base + urllib.parse.urlencode(
         {
             "query": brand,
@@ -799,6 +822,189 @@ def fetch_fda_and_trials(
     }
 
 
+def _parse_sec_ftd_zip_bytes(zbytes: bytes, ticker: str) -> tuple[set[str], dict[str, tuple[int, float]]]:
+    """Parse one SEC cnsfailsYYYYMM[a|b].zip archive in memory, returning (all_dates, {date: (shares, usd)})."""
+    tk_up = (ticker or "").strip().upper().replace("-", ".")
+    tk_alt = (ticker or "").strip().upper()
+    all_dates: set[str] = set()
+    by_date: dict[str, tuple[int, float]] = {}
+
+    with zipfile.ZipFile(io.BytesIO(zbytes)) as zf:
+        for name in zf.namelist():
+            if not name.lower().endswith(".txt"):
+                continue
+            for line in zf.read(name).decode("latin-1", errors="ignore").splitlines():
+                parts = line.split("|")
+                if len(parts) < 6 or not parts[0].isdigit() or len(parts[0]) != 8:
+                    continue
+                dt_s = parts[0]
+                all_dates.add(dt_s)
+                sym = parts[2].strip().upper()
+                if sym not in {tk_up, tk_alt}:
+                    continue
+                try:
+                    qty = int(parts[3].strip())
+                except ValueError:
+                    continue
+                try:
+                    px = float(parts[5].strip())
+                except ValueError:
+                    px = 0.0
+                prev_q, prev_usd = by_date.get(dt_s, (0, 0.0))
+                by_date[dt_s] = (prev_q + qty, prev_usd + (qty * px if px > 0 else 0.0))
+    return all_dates, by_date
+
+
+def fetch_sec_ftd_and_regsho(
+    ticker: str,
+    adtv_20d_usd: float | None = None,
+    use_cache: bool = True,
+    cache_dir: Path | None = DEFAULT_CACHE_DIR,
+) -> dict:
+    """Query official SEC Fails-to-Deliver (FTD) half-month archives & Nasdaq Reg SHO Threshold List."""
+    tk_up = (ticker or "").strip().upper()
+    if not tk_up:
+        return {"available": False, "source": "SEC FTD & Nasdaq Reg SHO", "query": "", "reason": "Empty ticker."}
+
+    sec_hdr = {"User-Agent": get_sec_user_agent(), "Accept-Encoding": "identity"}
+    all_dates: set[str] = set()
+    by_date: dict[str, tuple[int, float]] = {}
+    scanned_files: list[str] = []
+    errors: list[str] = []
+
+    try:
+        idx_raw = _http_get_bytes(
+            "https://www.sec.gov/data-research/sec-markets-data/fails-deliver-data",
+            headers=sec_hdr,
+            cache_dir=cache_dir,
+            ttl_seconds=86400,
+            use_cache=use_cache,
+            is_sec=True,
+        ).decode("utf-8", errors="ignore")
+        zip_paths: list[str] = []
+        seen_z: set[str] = set()
+        for zp in re.findall(r"/files/data/fails-deliver-data/cnsfails\d{6}[ab]\.zip", idx_raw, re.IGNORECASE):
+            if zp not in seen_z:
+                seen_z.add(zp)
+                zip_paths.append(zp)
+        for zp in zip_paths[:2]:
+            zbytes = _http_get_bytes(
+                f"https://www.sec.gov{zp}",
+                headers=sec_hdr,
+                cache_dir=cache_dir,
+                ttl_seconds=86400,
+                use_cache=use_cache,
+                is_sec=True,
+            )
+            d_set, d_map = _parse_sec_ftd_zip_bytes(zbytes, tk_up)
+            all_dates.update(d_set)
+            for k_d, (q_v, u_v) in d_map.items():
+                pq, pu = by_date.get(k_d, (0, 0.0))
+                by_date[k_d] = (pq + q_v, pu + u_v)
+            scanned_files.append(zp.rsplit("/", 1)[-1])
+    except Exception as exc:
+        errors.append(f"SEC FTD: {exc}")
+
+    # Check Nasdaq Reg SHO Threshold List across recent weekdays (last 7 calendar days)
+    reg_sho_checked = False
+    reg_sho_flag = False
+    reg_sho_date: str | None = None
+    today_dt = date.today()
+    for d_off in range(0, 7):
+        cand_dt = today_dt - timedelta(days=d_off)
+        if cand_dt.weekday() >= 5:
+            continue
+        ymd = cand_dt.strftime("%Y%m%d")
+        reg_url = f"https://www.nasdaqtrader.com/dynamic/symdir/regsho/nasdaqth{ymd}.txt"
+        try:
+            reg_raw = _http_get_bytes(
+                reg_url,
+                headers={"User-Agent": "EdgarXRay/4.0"},
+                cache_dir=cache_dir,
+                ttl_seconds=86400,
+                use_cache=use_cache,
+                is_sec=False,
+            ).decode("utf-8", errors="ignore")
+            if "Symbol|Security Name" in reg_raw:
+                reg_sho_checked = True
+                reg_sho_date = cand_dt.isoformat()
+                reg_sho_flag = any(
+                    ln.split("|", 1)[0].strip().upper() == tk_up for ln in reg_raw.splitlines()[1:]
+                )
+                break
+        except Exception:
+            continue
+
+    if not scanned_files and not reg_sho_checked:
+        return {
+            "available": False,
+            "source": "SEC FTD & Nasdaq Reg SHO",
+            "query": tk_up,
+            "reason": "; ".join(errors) or "SEC FTD and Nasdaq Reg SHO endpoints unavailable.",
+        }
+
+    # Compute consecutive FTD streak across actual market settlement dates in scanned files
+    max_consec = 0
+    cur_consec = 0
+    for dt_s in sorted(all_dates):
+        q_day, _u_day = by_date.get(dt_s, (0, 0.0))
+        if q_day >= 100:
+            cur_consec += 1
+            if cur_consec > max_consec:
+                max_consec = cur_consec
+        else:
+            cur_consec = 0
+
+    peak_shares = max((v[0] for v in by_date.values()), default=0)
+    peak_usd = max((v[1] for v in by_date.values()), default=0.0)
+    total_usd = sum(v[1] for v in by_date.values())
+    peak_pct_adtv = (peak_usd / adtv_20d_usd) if (adtv_20d_usd and adtv_20d_usd > 0 and peak_usd > 0) else None
+    latest_ftd_raw = max(by_date.keys()) if by_date else None
+    latest_ftd_iso = (
+        f"{latest_ftd_raw[:4]}-{latest_ftd_raw[4:6]}-{latest_ftd_raw[6:]}"
+        if latest_ftd_raw and len(latest_ftd_raw) == 8
+        else None
+    )
+
+    flag = bool(
+        reg_sho_flag
+        or (max_consec >= 5 and peak_usd >= 1_000_000.0)
+        or (peak_pct_adtv is not None and peak_pct_adtv >= 0.05)
+    )
+    note_parts: list[str] = []
+    if by_date:
+        adtv_s = f" ({peak_pct_adtv:.1%} of 20d ADTV)" if peak_pct_adtv is not None else ""
+        note_parts.append(
+            f"Peak FTD = {peak_shares:,} sh (${peak_usd / 1e6:,.2f}M){adtv_s}, {len(by_date)}d (max streak {max_consec}d)"
+        )
+    else:
+        note_parts.append(f"0 FTD records in {len(scanned_files)} latest SEC archive(s)")
+    if reg_sho_checked:
+        note_parts.append(f"Nasdaq Reg SHO Threshold ({reg_sho_date}): {'YES' if reg_sho_flag else 'No'}")
+    if flag:
+        note_parts.append("[ELEVATED SETTLEMENT / SQUEEZE STRESS]")
+
+    return {
+        "available": True,
+        "source": "SEC FTD & Nasdaq Reg SHO",
+        "query": tk_up,
+        "window": ", ".join(scanned_files) or (reg_sho_date or "recent"),
+        "files_scanned": scanned_files,
+        "ftd_days_count": len(by_date),
+        "max_consecutive_ftd_days": max_consec,
+        "peak_ftd_shares": peak_shares,
+        "peak_ftd_usd": peak_usd,
+        "total_ftd_usd": total_usd,
+        "peak_ftd_pct_adtv": peak_pct_adtv,
+        "latest_ftd_date": latest_ftd_iso,
+        "reg_sho_checked": reg_sho_checked,
+        "reg_sho_date": reg_sho_date,
+        "reg_sho_threshold_flag": reg_sho_flag,
+        "flag": flag,
+        "note": " | ".join(note_parts),
+    }
+
+
 def collect_public_alt_data(
     metadata: dict,
     sec_events: dict,
@@ -851,6 +1057,12 @@ def collect_public_alt_data(
         )
         signals["fda_and_trials"] = fetch_fda_and_trials(
             legal_name, sic_int, force_all=force_all, use_cache=use_cache, cache_dir=cache_dir
+        )
+        signals["sec_ftd_regsho"] = fetch_sec_ftd_and_regsho(
+            ticker,
+            adtv_20d_usd=quote.get("adtv_20d_usd"),
+            use_cache=use_cache,
+            cache_dir=cache_dir,
         )
 
     active_alt_flags: list[str] = list(sec_alt.get("notes") or [])

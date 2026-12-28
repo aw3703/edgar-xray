@@ -29,7 +29,9 @@ from edgar_client import (  # noqa: E402
     fetch_dated_log_returns,
     fetch_earnings_release_exhibits,
     fetch_exhibit_21,
+    fetch_filing_summary_segment_reports,
     fetch_filing_text,
+    fetch_foreign_6k_earnings_exhibits,
     fetch_market_quote,
     fetch_recent_form4_transactions,
     fetch_submissions,
@@ -54,7 +56,7 @@ from interrogation import (  # noqa: E402
 from proxy_audit import analyze_proxy_statement  # noqa: E402
 from real_options import compute_real_options_analysis  # noqa: E402
 from sector_models import compute_sector_diagnostics  # noqa: E402
-from table_parser import extract_segment_table  # noqa: E402
+from table_parser import extract_segment_table, parse_sec_rfile_segment_table  # noqa: E402
 from value_engine import (  # noqa: E402
     _clamp,
     _fmt_days,
@@ -70,6 +72,7 @@ from value_engine import (  # noqa: E402
     compute_forensic_screen,
     compute_intangible_capital_adjustment,
     compute_valuation_anchor,
+    maybe_enrich_multiclass_shares,
     reformulate_statements,
 )
 
@@ -1349,6 +1352,8 @@ def compute_short_risk_playbook(
     modern_res: dict | None = None,
     ads_ratio: float = 1.0,
     alt_data_res: dict | None = None,
+    short_interest_pct: float | None = None,
+    borrow_fee_bps: float | None = None,
 ) -> dict:
     """Compute 4-Pillar Scorecard, 5-Axis Short Pitch Evaluator, Tiered Catalysts, Mob Regime & Zero-MNPI Playbook."""
     val = base_res["valuation"]
@@ -1405,9 +1410,39 @@ def compute_short_risk_playbook(
     if sec_ev.get("shelf_offerings_count_3y", 0) >= 3:
         squeeze_flags.append(f"Active capital-markets issuance ({sec_ev['shelf_offerings_count_3y']} shelf/ATM filings in 36M) — watch dilution/ATM overhangs.")
 
-    if has_trap or (ratio_52w and ratio_52w >= 3.0 and sigma_ann and sigma_ann > 0.70) or (mkt_cap and mkt_cap < 5e8 and sigma_ann and sigma_ann > 0.65) or (adtv_20d is not None and adtv_20d < 5_000_000.0):
+    ftd_sig = ((alt_data_res or {}).get("signals") or {}).get("sec_ftd_regsho") or {}
+    reg_sho_hit = bool(ftd_sig.get("reg_sho_threshold_flag"))
+    if ftd_sig.get("available") and ftd_sig.get("flag"):
+        squeeze_flags.append(f"Official SEC FTD / Reg SHO Alert: {ftd_sig.get('note')}")
+
+    short_borrow_metrics: dict = {"available": False}
+    if short_interest_pct is not None or borrow_fee_bps is not None:
+        dtc = (
+            (float(short_interest_pct) / 100.0) * mkt_cap / adtv_20d
+            if (short_interest_pct is not None and short_interest_pct > 0 and mkt_cap and adtv_20d and adtv_20d > 0)
+            else None
+        )
+        carry_drag = (float(borrow_fee_bps) / 10000.0) if (borrow_fee_bps is not None and borrow_fee_bps > 0) else None
+        sb_flags: list[str] = []
+        if short_interest_pct is not None and short_interest_pct >= 15.0:
+            sb_flags.append(f"Crowded Short Interest ({short_interest_pct:.1f}% of MktCap/Float)")
+        if dtc is not None and dtc >= 5.0:
+            sb_flags.append(f"High Days-to-Cover ({dtc:.1f}d based on 20d ADTV)")
+        if borrow_fee_bps is not None and borrow_fee_bps >= 500.0:
+            sb_flags.append(f"Hard-to-Borrow Carry Drag ({borrow_fee_bps:.0f} bps / {carry_drag:.1%} annualized)")
+        squeeze_flags.extend(sb_flags)
+        short_borrow_metrics = {
+            "available": True,
+            "short_interest_pct": short_interest_pct,
+            "days_to_cover": dtc,
+            "borrow_fee_bps": borrow_fee_bps,
+            "annual_carry_drag": carry_drag,
+            "flags": sb_flags,
+        }
+
+    if reg_sho_hit or has_trap or (ratio_52w and ratio_52w >= 3.0 and sigma_ann and sigma_ann > 0.70) or (mkt_cap and mkt_cap < 5e8 and sigma_ann and sigma_ann > 0.65) or (adtv_20d is not None and adtv_20d < 5_000_000.0):
         mob_regime = "AVOID_OR_OPTIONS_ONLY"
-    elif (ratio_52w and ratio_52w >= 2.2) or (sigma_ann and sigma_ann > 0.55) or ((q.get("six_month_return") or 0) > 0.60) or (adtv_20d is not None and adtv_20d < 20_000_000.0):
+    elif (short_interest_pct is not None and short_interest_pct >= 20.0) or (ftd_sig.get("flag")) or (ratio_52w and ratio_52w >= 2.2) or (sigma_ann and sigma_ann > 0.55) or ((q.get("six_month_return") or 0) > 0.60) or (adtv_20d is not None and adtv_20d < 20_000_000.0):
         mob_regime = "WAIT_TO_FADE_OR_CAPPED_SPREADS"
     elif (sigma_ann and sigma_ann > 0.35) or (mkt_cap and mkt_cap < 2e9):
         mob_regime = "PLAY_SMALL_SIZED"
@@ -1607,6 +1642,7 @@ def compute_short_risk_playbook(
         },
         "catalyst_tiers": catalyst_tiers,
         "crowd_mob_regime": mob_regime,
+        "short_borrow_metrics": short_borrow_metrics,
         "short_pitch_evaluator": short_pitch_evaluator,
         "volatility_sizing": sizing,
         "zero_mnpi_var_playbook": var_tasks,
@@ -2141,6 +2177,9 @@ def run_xray_analysis(
     option_years: float = 5.0,
     option_vol: float = 0.50,
     option_prob: float = 1.0,
+    consensus_eps: float | None = None,
+    short_interest_pct: float | None = None,
+    borrow_fee_bps: float | None = None,
     use_cache: bool = True,
     cache_dir: Path | None = DEFAULT_CACHE_DIR,
 ) -> dict:
@@ -2176,6 +2215,18 @@ def run_xray_analysis(
     if not annual:
         raise ValueError(f"No annual XBRL statements found for {metadata['ticker']}.")
 
+    resolved_shares, resolved_cur_warn = maybe_enrich_multiclass_shares(
+        extracted,
+        submissions,
+        metadata,
+        as_of_date=as_of_date,
+        always_check_r1=bool(as_of_date is not None or not skip_peers or not skip_10k),
+        use_cache=use_cache,
+        cache_dir=cache_dir,
+    )
+    extracted["latest_shares"] = resolved_shares
+    extracted["currency_warning"] = resolved_cur_warn
+
     pos_revs = [r["revenue"] for r in annual if r.get("revenue") and r["revenue"] > 0]
     hist_rev_cagr = (
         (pos_revs[-1] / pos_revs[0]) ** (1.0 / (len(pos_revs) - 1)) - 1.0
@@ -2206,6 +2257,7 @@ def run_xray_analysis(
         prior_rec=annual[-2] if len(annual) >= 2 else None,
         prior_ref=ref_objs[-2] if len(ref_objs) >= 2 else None,
         quote_splits=quote.get("splits_up_to_cutoff"),
+        consensus_eps=consensus_eps,
     )
     forensic = compute_forensic_screen(
         annual,
@@ -2296,6 +2348,38 @@ def run_xray_analysis(
         )
     else:
         segment_res = {"available": False, "reason": "Skipped (--skip-10k) or no 10-K/20-F HTML."}
+
+    # Upgrade missing or geography-only segment disclosures using structured SEC FilingSummary.xml R*.htm schedules
+    if not skip_10k and (diff_10k or not skip_peers) and (
+        not segment_res.get("available") or segment_res.get("table_kind") == "GEOGRAPHIC_DISAGGREGATION"
+    ):
+        ann_list = sec_events.get("recent_annual_filings") or []
+        if ann_list:
+            try:
+                r_reports = fetch_filing_summary_segment_reports(
+                    metadata["cik_int"],
+                    ann_list[0],
+                    max_reports=3,
+                    use_cache=use_cache,
+                    cache_dir=cache_dir,
+                )
+                r_best: dict | None = None
+                for rpt in r_reports:
+                    cand_r = parse_sec_rfile_segment_table(
+                        rpt["raw_html"],
+                        short_name=rpt["short_name"],
+                        consolidated_revenue=annual[-1].get("revenue"),
+                    )
+                    if cand_r.get("available"):
+                        if cand_r.get("table_kind") == "REPORTABLE_SEGMENTS":
+                            r_best = cand_r
+                            break
+                        if r_best is None:
+                            r_best = cand_r
+                if r_best is not None:
+                    segment_res = r_best
+            except Exception:
+                pass
 
     if skip_form4:
         form4_res = {"filings_scanned": 0, "skipped": True}
@@ -2463,6 +2547,16 @@ def run_xray_analysis(
                     max_exhibits=2 if idx_e == 0 else 1,
                 )
             )
+        if not exhibits and sec_events.get("recent_foreign_6ks"):
+            exhibits.extend(
+                fetch_foreign_6k_earnings_exhibits(
+                    metadata["cik_int"],
+                    sec_events.get("recent_foreign_6ks") or [],
+                    max_releases=3,
+                    use_cache=use_cache,
+                    cache_dir=cache_dir,
+                )
+            )
         core_snapshot = {
             "reformulated": ref_dicts,
             "forensic": forensic,
@@ -2544,6 +2638,8 @@ def run_xray_analysis(
         modern_res=modern_res,
         ads_ratio=ads_ratio,
         alt_data_res=alt_data_res,
+        short_interest_pct=short_interest_pct,
+        borrow_fee_bps=borrow_fee_bps,
     )
 
     return {
@@ -2914,6 +3010,11 @@ def format_xray_markdown(payload: dict) -> str:
             cn = val["core_normalized"]
             lines.append(
                 f"- **Core-Normalized Anchor ({cn['reason']})**: `Core Norm. NI = {_fmt_money(cn['core_normalized_ni'])}` -> **`P/E_norm = {_fmt_mult(cn['p_e_normalized'])}`**, `V_no_growth_norm = {_fmt_ps_sh(cn['v_no_growth_per_share_normalized'])}`, `g_implied_norm = {_fmt_pct(cn['g_implied_normalized'], 2)}`"
+            )
+        cons = val.get("street_consensus") or {}
+        if cons.get("available"):
+            lines.append(
+                f"- **Street Consensus Comparison (`${cons['consensus_eps']:,.2f}/sh`)**: `Consensus Fwd NI = {_fmt_money(cons['consensus_forward_ni'])}` (`{_fmt_pct(cons.get('consensus_vs_audited_ni_pct'))}` vs E_1) | `Consensus P/E = {_fmt_mult(cons.get('consensus_pe'))}` | `Consensus g_implied = {_fmt_pct(cons.get('consensus_g_implied'), 2)}`"
             )
     elif core.get("quote_error"):
         lines.append(f"> **QUOTE NOTICE**: {core['quote_error']}")
@@ -3334,8 +3435,15 @@ def format_xray_markdown(payload: dict) -> str:
 
     comm = pro.get("management_commentary") or {}
     if comm.get("available"):
-        lines.append("\n### 8-K Item 2.02 Earnings Release & Transcript Cross-Check")
+        lines.append("\n### 8-K Item 2.02 / 6-K Earnings Release & Transcript Cross-Check")
         lines.append(f"- **Sources**: {'; '.join(comm.get('sources') or [])}")
+        gsig = comm.get("guidance_signals") or {}
+        if gsig.get("direction") and gsig["direction"] != "UNSPECIFIED":
+            lines.append(f"- **Guidance Signal**: `{gsig['direction']}`")
+            for rg in (gsig.get("revenue_guidance_snippets") or [])[:2]:
+                lines.append(f"  - `[Rev Guidance]` {rg}")
+            for mg in (gsig.get("margin_or_eps_snippets") or [])[:2]:
+                lines.append(f"  - `[Margin/EPS Guidance]` {mg}")
         ngp = comm.get("nongaap_persistence") or {}
         if ngp.get("persistent_categories"):
             lines.append(
@@ -3438,7 +3546,7 @@ def format_xray_markdown(payload: dict) -> str:
                 lines.append(
                     f"  - **IPO Lockup Window**: Est. IPO `{ipo_i['ipo_date']}` (`{ipo_i['days_since_ipo']}d` ago), est. 180d expiry `{ipo_i['est_lockup_expiry']}`"
                 )
-        for key in ("macro_10y_yield", "usaspending", "wikipedia_attention", "hn_mindshare", "cfpb_complaints", "fda_and_trials"):
+        for key in ("macro_10y_yield", "sec_ftd_regsho", "usaspending", "wikipedia_attention", "hn_mindshare", "cfpb_complaints", "fda_and_trials"):
             sd = sigs.get(key)
             if not sd or not sd.get("available"):
                 continue
@@ -3482,6 +3590,14 @@ def format_xray_markdown(payload: dict) -> str:
     # 9. Institutional Playbook, 5-Axis Evaluator, Tiered Catalysts & Zero-MNPI Playbook
     lines.append("\n## 9. Risk Controls, 5-Axis Pitch Evaluator, Catalysts & Zero-MNPI Playbook")
     lines.append(f"- **Crowd / Mob Guardrail**: **`{srp['crowd_mob_regime']}`**")
+    sbm = srp.get("short_borrow_metrics") or {}
+    if sbm.get("available"):
+        si_s = f"{sbm['short_interest_pct']:.1f}%" if sbm.get("short_interest_pct") is not None else "N/A"
+        dtc_s = _fmt_days(sbm.get("days_to_cover"), 1)
+        bf_s = f"{sbm['borrow_fee_bps']:.0f} bps ({_fmt_pct(sbm.get('annual_carry_drag'))}/yr)" if sbm.get("borrow_fee_bps") is not None else "N/A"
+        lines.append(
+            f"- **Borrow & Short Crowding Inputs**: Short Interest `{si_s}` | Days to Cover `{dtc_s}` | Borrow Fee Carry `{bf_s}`"
+        )
     fn = srp["four_necessities"]
     lines.append("### The 4-Pillar Scorecard")
     lines.append(f"- **1. Fundamentals / Multiple Mispricing**: {'; '.join(fn['1_fundamentals_or_multiple'])}")
@@ -3544,6 +3660,9 @@ def main() -> int:
     parser.add_argument("--gdp-growth", type=float, default=0.04)
     parser.add_argument("--risk-free-rate", type=float, default=0.043, help="Risk-free benchmark r_f (default 0.043)")
     parser.add_argument("--forward-ni", type=float, default=None)
+    parser.add_argument("--consensus-eps", type=float, default=None, help="Optional Street consensus FY1 EPS ($) for expectation comparison")
+    parser.add_argument("--short-interest-pct", type=float, default=None, help="Optional Short Interest %% of float/mktcap for days-to-cover & squeeze guardrails")
+    parser.add_argument("--borrow-fee-bps", type=float, default=None, help="Optional annual Prime-Broker borrow fee rate in bps (e.g. 500 = 5%%)")
     parser.add_argument("--max-loss-bps", type=float, default=100.0)
     parser.add_argument("--use-ttm", action="store_true", help="Anchor E_1 on latest 10-Q TTM Net Income")
     parser.add_argument("--ads-ratio", type=float, default=1.0, help="Ordinary shares per ADS (e.g. 8 for BABA 20-F)")
@@ -3664,6 +3783,9 @@ def main() -> int:
         gdp_growth=args.gdp_growth,
         risk_free_rate=args.risk_free_rate,
         forward_ni=args.forward_ni,
+        consensus_eps=args.consensus_eps,
+        short_interest_pct=args.short_interest_pct,
+        borrow_fee_bps=args.borrow_fee_bps,
         max_loss_bps=args.max_loss_bps,
         use_ttm=args.use_ttm,
         ads_ratio=args.ads_ratio,

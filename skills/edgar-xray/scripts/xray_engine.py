@@ -2205,6 +2205,7 @@ def run_xray_analysis(
         hist_rev_cagr=hist_rev_cagr,
         prior_rec=annual[-2] if len(annual) >= 2 else None,
         prior_ref=ref_objs[-2] if len(ref_objs) >= 2 else None,
+        quote_splits=quote.get("splits_up_to_cutoff"),
     )
     forensic = compute_forensic_screen(
         annual,

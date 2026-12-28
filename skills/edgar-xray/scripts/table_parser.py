@@ -191,12 +191,13 @@ def _is_title_continuation(label: str) -> bool:
 def _extract_person_name(label: str) -> str:
     # Split before common title tokens even when HTML lacks whitespace (e.g., "Nikesh AroraChief Executive Officer")
     cleaned = re.split(
-        r"(?=(?:Technoking\b|Chairman\b|Chief\b|President\b|CEO\b|CFO\b|EVP\b|SVP\b|Principal\b|Interim\b|Co-CEO\b))",
+        r"(?=(?:Co-Chief\b|Co-President\b|Co-Founder\b|Technoking\b|Chairman\b|Chief\b|President\b|CEO\b|CFO\b|EVP\b|SVP\b|Principal\b|Interim\b|Co-CEO\b))",
         label,
         maxsplit=1,
         flags=re.IGNORECASE,
     )[0]
     cleaned = re.sub(r"[\s,;:|/–—-]+$", "", cleaned).strip()
+    cleaned = re.sub(r"\s+\b(?:co|former|retired)\s*$", "", cleaned, flags=re.IGNORECASE).strip()
     return cleaned or label.strip()
 
 
@@ -457,7 +458,20 @@ _SEG_SECTION_STOP_RE = re.compile(
     r"segment\s+(?:operating\s+)?(?:income|profit|margin|assets)|cost\s+of\s+(?:revenues?|sales)|gross\s+profit)\b",
     re.IGNORECASE,
 )
-_SEG_GEO_ONLY_RE = re.compile(r"\b(?:geographic|theater|region|country|countries)\b", re.IGNORECASE)
+_SEG_GEO_ONLY_RE = re.compile(r"\b(?:geograph(?:ic|y)|theater|region|country|countries)\b", re.IGNORECASE)
+_SEG_NON_REV_PRE_RE = re.compile(
+    r"\b(?:single\s+operating\s+segment|unearned\s+revenue|long-lived\s+assets|right-of-use\s+assets|"
+    r"goodwill|capital\s+expenditures|depreciation\s+and\s+amortization|summary\s+results\s+of\s+operations|"
+    r"property\s+and\s+equipment|segment\s+assets)\b",
+    re.IGNORECASE,
+)
+_SEG_PNL_BS_ROW_RE = re.compile(
+    r"^(?:revenues?|net\s+sales|total\s+revenues?|gross\s+margin|goodwill|intangible\s+assets?|"
+    r"sales\s+and\s+marketing|technology\s+and\s+development|research\s+and\s+development|"
+    r"general\s+and\s+administrative|compensation\s+and\s+benefits|interest\s+expense|"
+    r"other\s+segment\s+items|fuel|consolidated|energy\s+operations|real\s+estate\s+operating)\b",
+    re.IGNORECASE,
+)
 _SEG_GEO_ROW_RE = re.compile(
     r"^(?:united\s+states|u\.?s\.?(?:\s+operations)?|non-u\.?s\.?(?:\s+operations)?|domestic|international|"
     r"other\s+international|rest\s+of\s+(?:the\s+)?world|americas|other\s+americas|north\s+america|latin\s+america|"
@@ -533,6 +547,18 @@ def _parse_segment_candidate(pre_txt: str, raw_rows: list[list[str]]) -> dict | 
     if len(cleaned_rows) < 4:
         return None
 
+    tight_pre = pre_txt[-130:].lower()
+    very_tight_pre = pre_txt[-90:].lower()
+    non_rev_pre = pre_txt[-160:].lower()
+    has_explicit_rev_disagg = bool(
+        re.search(
+            r"\b(?:revenues?|net\s+sales)\s+(?:and\s+gross\s+profit\s+)?(?:by|classified\s+by)\b|\bdisaggregation\s+of\s+revenue\b",
+            tight_pre,
+        )
+    )
+    if _SEG_NON_REV_PRE_RE.search(non_rev_pre) and not has_explicit_rev_disagg:
+        return None
+
     blob = (pre_txt + " " + " ".join(" ".join(r) for r in cleaned_rows[:5])).lower()
     if _SEG_BLACKLIST_RE.search(blob) and not _SEG_CONTEXT_RE.search(blob):
         return None
@@ -605,6 +631,8 @@ def _parse_segment_candidate(pre_txt: str, raw_rows: list[list[str]]) -> dict | 
                     segments_raw[-1]["prior_profit"] = nums[p_slot]
     else:
         # Layout 1: row-per-segment
+        pnl_bs_row_hits = 0
+        first_data_lbl: str | None = None
         for r in data_rows:
             lbl, nums = _row_num_vals(r)
             if not lbl:
@@ -616,6 +644,11 @@ def _parse_segment_candidate(pre_txt: str, raw_rows: list[list[str]]) -> dict | 
                 continue
             if _SEG_GRAND_TOTAL_RE.match(low_l):
                 break
+            if first_data_lbl is None:
+                first_data_lbl = low_l
+            if _SEG_PNL_BS_ROW_RE.match(low_l):
+                pnl_bs_row_hits += 1
+                continue
             if low_l.startswith("total ") or low_l.endswith(" percentage change") or "%" in low_l:
                 continue
             if len(nums) <= max_slot:
@@ -624,6 +657,7 @@ def _parse_segment_candidate(pre_txt: str, raw_rows: list[list[str]]) -> dict | 
                 continue
             # Filter obvious expense/percentage rows
             if any(exp in low_l for exp in ("cost of ", "operating expense", "gross profit", "operating income", "amortization", "depreciation")):
+                pnl_bs_row_hits += 1
                 continue
             segments_raw.append(
                 {
@@ -634,23 +668,38 @@ def _parse_segment_candidate(pre_txt: str, raw_rows: list[list[str]]) -> dict | 
                     "prior_profit": None,
                 }
             )
+        if pnl_bs_row_hits >= 2 or (first_data_lbl and re.match(r"^(?:goodwill|revenues?)\b", first_data_lbl)):
+            return None
 
     pos_segs = [s for s in segments_raw if s["latest_rev"] > 0]
     if len(pos_segs) < 2:
         return None
 
     geo_row_hits = sum(1 for s in pos_segs if _SEG_GEO_ROW_RE.search(s["name"].strip()))
-    near_pre = pre_txt[-220:].lower()
+    explicit_seg_hdr = bool(re.search(r"\b(?:reportable|operating|business)\s+segments?\b", tight_pre))
+    explicit_prod_hdr = bool(
+        re.search(
+            r"\b(?:product\s+and\s+service|products\s+and\s+services|similar\s+products|product\s+categor|by\s+product)\b",
+            tight_pre,
+        )
+    )
+    all_rows_geo = geo_row_hits == len(pos_segs)
     is_geo = bool(
-        (geo_row_hits * 2 >= len(pos_segs))
-        or _SEG_GEO_ONLY_RE.search(near_pre)
-        or (_SEG_GEO_ONLY_RE.search(blob) and "product" not in blob and "reportable" not in blob)
+        all_rows_geo
+        or (geo_row_hits * 2 >= len(pos_segs) and not explicit_seg_hdr)
+        or (
+            _SEG_GEO_ONLY_RE.search(very_tight_pre)
+            and not explicit_prod_hdr
+            and (not explicit_seg_hdr or "geography" in very_tight_pre)
+        )
     )
     if is_geo:
         kind = "GEOGRAPHIC_DISAGGREGATION"
-    elif len(rev_label_indices) >= 2 or re.search(r"\b(?:reportable|operating|business)\s+segments?\b", near_pre):
+    elif explicit_prod_hdr and not explicit_seg_hdr and len(rev_label_indices) < 2:
+        kind = "PRODUCT_DISAGGREGATION"
+    elif len(rev_label_indices) >= 2 or explicit_seg_hdr:
         kind = "REPORTABLE_SEGMENTS"
-    elif "product" in near_pre or "disaggregation" in near_pre or "product" in blob or "disaggregation" in blob:
+    elif "product" in tight_pre or "disaggregation" in tight_pre or "product" in blob or "disaggregation" in blob:
         kind = "PRODUCT_DISAGGREGATION"
     else:
         kind = "REPORTABLE_SEGMENTS"

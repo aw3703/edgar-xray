@@ -236,12 +236,12 @@ def fetch_usaspending_contracts(
 
     query_term = brand.upper()
     today = date.today()
-    start_str = f"{today.year - 3}-10-01"
-    end_str = f"{today.year + 1}-09-30"
+    start_str = (today - timedelta(days=730)).isoformat()
+    end_str = today.isoformat()
     url = "https://api.usaspending.gov/api/v2/search/spending_over_time/"
     payload = json.dumps(
         {
-            "group": "fiscal_year",
+            "group": "month",
             "filters": {
                 "recipient_search_text": [query_term],
                 "time_period": [{"start_date": start_str, "end_date": end_str}],
@@ -258,7 +258,7 @@ def fetch_usaspending_contracts(
             cache_dir=cache_dir,
             ttl_seconds=86400,
             use_cache=use_cache,
-            timeout=12,
+            timeout=15,
         )
     except Exception as exc:
         return {
@@ -269,13 +269,22 @@ def fetch_usaspending_contracts(
             "reason": f"API unavailable or timed out: {exc}",
         }
 
+    by_month: dict[tuple[int, int], float] = {}
     by_fy: dict[int, float] = {}
     for row in data.get("results") or []:
-        fy_raw = (row.get("time_period") or {}).get("fiscal_year")
+        tp = row.get("time_period") or {}
+        fy_raw = tp.get("fiscal_year")
+        mo_raw = tp.get("month")
+        amt = float(row.get("aggregated_amount") or 0.0)
         if fy_raw and str(fy_raw).isdigit():
-            by_fy[int(fy_raw)] = float(row.get("aggregated_amount") or 0.0)
+            fy_i = int(fy_raw)
+            by_fy[fy_i] = by_fy.get(fy_i, 0.0) + amt
+            if mo_raw and str(mo_raw).isdigit():
+                mo_i = int(mo_raw)
+                if 1 <= mo_i <= 12:
+                    by_month[(fy_i, mo_i)] = amt
 
-    if not by_fy:
+    if not by_month and not by_fy:
         return {
             "available": True,
             "source": "USASpending.gov",
@@ -290,7 +299,46 @@ def fetch_usaspending_contracts(
             "note": "No federal contract obligations recorded in window.",
         }
 
+    if len(by_month) >= 13:
+        sorted_months = sorted(by_month.keys())
+        tail_24 = sorted_months[-24:]
+        recent_keys = tail_24[-12:]
+        prior_keys = tail_24[:-12]
+        latest_amt = sum(by_month[k] for k in recent_keys)
+        raw_prior = sum(by_month[k] for k in prior_keys)
+        prior_amt = raw_prior * (12.0 / len(prior_keys)) if len(prior_keys) >= 6 else None
+        yoy_pct = (latest_amt - prior_amt) / prior_amt if (prior_amt is not None and prior_amt >= 1_000_000.0) else None
+
+        flag = False
+        note = f"Trailing 12M obligations = ${latest_amt / 1e6:,.1f}M"
+        if yoy_pct is not None and prior_amt is not None:
+            note += f" (YoY {yoy_pct:+.1%} vs prior 12M ${prior_amt / 1e6:,.1f}M)"
+            if prior_amt >= 25_000_000.0 and yoy_pct <= -0.20:
+                flag = True
+                note += " [FEDERAL CONTRACT DECELERATION / CLIFF]"
+            elif latest_amt >= 25_000_000.0 and yoy_pct >= 0.30:
+                note += " [STRONG FEDERAL CONTRACT EXPANSION]"
+
+        return {
+            "available": True,
+            "source": "USASpending.gov",
+            "query": query_term,
+            "window": f"{start_str} to {end_str} (Rolling T12M vs Prior 12M)",
+            "by_fiscal_year": {str(k): v for k, v in sorted(by_fy.items())},
+            "trailing_12m_amount": latest_amt,
+            "prior_12m_amount": prior_amt,
+            "latest_fy": sorted(by_fy.keys())[-1] if by_fy else None,
+            "latest_amount": latest_amt,
+            "prior_amount": prior_amt,
+            "yoy_pct": yoy_pct,
+            "flag": flag,
+            "note": note,
+        }
+
     sorted_fys = sorted(by_fy.keys())
+    cur_fed_fy = today.year + 1 if today.month >= 10 else today.year
+    if len(sorted_fys) >= 3 and sorted_fys[-1] == cur_fed_fy and (today.month >= 10 or today.month <= 7):
+        sorted_fys = sorted_fys[:-1]
     latest_fy = sorted_fys[-1]
     latest_amt = by_fy[latest_fy]
     prior_amt = by_fy[sorted_fys[-2]] if len(sorted_fys) >= 2 else None
@@ -516,8 +564,13 @@ def fetch_hn_developer_mindshare(
     )
 
     try:
-        r_recent = _alt_http_json(u_recent, cache_dir=cache_dir, ttl_seconds=86400, use_cache=use_cache, timeout=10)
-        r_prior = _alt_http_json(u_prior, cache_dir=cache_dir, ttl_seconds=86400, use_cache=use_cache, timeout=10)
+        hn_hdr = {"Accept": "application/json"}
+        r_recent = _alt_http_json(
+            u_recent, headers=hn_hdr, cache_dir=cache_dir, ttl_seconds=86400, use_cache=use_cache, timeout=18
+        )
+        r_prior = _alt_http_json(
+            u_prior, headers=hn_hdr, cache_dir=cache_dir, ttl_seconds=86400, use_cache=use_cache, timeout=18
+        )
     except Exception as exc:
         return {
             "available": False,
@@ -603,15 +656,23 @@ def fetch_cfpb_complaints(
 
     base = "https://www.consumerfinance.gov/data-research/consumer-complaints/search/api/v1/?"
     u_rec = base + urllib.parse.urlencode(
-        {"search_term": brand, "size": 1, "date_received_min": rec_min, "date_received_max": rec_max}
+        {"search_term": brand, "size": 0, "date_received_min": rec_min, "date_received_max": rec_max}
     )
     u_pri = base + urllib.parse.urlencode(
-        {"search_term": brand, "size": 1, "date_received_min": pri_min, "date_received_max": pri_max}
+        {"search_term": brand, "size": 0, "date_received_min": pri_min, "date_received_max": pri_max}
     )
 
+    cfpb_hdr = {
+        "Accept": "application/json",
+        "User-Agent": "EdgarXRay/3.6 (https://github.com/aw3703/edgar-xray)",
+    }
     try:
-        d_rec = _alt_http_json(u_rec, cache_dir=cache_dir, ttl_seconds=86400, use_cache=use_cache, timeout=12)
-        d_pri = _alt_http_json(u_pri, cache_dir=cache_dir, ttl_seconds=86400, use_cache=use_cache, timeout=12)
+        d_rec = _alt_http_json(
+            u_rec, headers=cfpb_hdr, cache_dir=cache_dir, ttl_seconds=86400, use_cache=use_cache, timeout=18
+        )
+        d_pri = _alt_http_json(
+            u_pri, headers=cfpb_hdr, cache_dir=cache_dir, ttl_seconds=86400, use_cache=use_cache, timeout=18
+        )
     except Exception as exc:
         return {
             "available": False,

@@ -687,8 +687,8 @@ _HTML_TAG_STRIP_RE = re.compile(r"<[^>]+>")
 _EX21_HEADER_NOISE_RE = re.compile(
     r"^(?:ex-?21(?:\.\d+)?|ex-?8(?:\.\d+)?|.*\.html?|document|exhibit\s+(?:21|8)(?:\.\d+)?|"
     r"list\s+of\s+subsidiaries(?:\s+and\s+consolidated\s+entities)?(?:\s+of)?|"
-    r"subsidiaries(?:\s+of\b.*)?|subsidiary\s+name|name\s+of\s+(?:subsidiary|entity)|"
-    r"entity\s+name|jurisdiction\s+of\s+(?:incorporation|organization)|"
+    r"subsidiar(?:y|ies)(?:\s+of\b.*)?|subsidiary\s+name|name\s+of\s+(?:subsidiary|entity)|"
+    r"entity\s+name|jurisdiction(?:\s+of\s+(?:incorporation|organization))?|"
     r"state\s+or\s+(?:other\s+)?jurisdiction(?:\s+of\s+(?:incorporation|organization))?|"
     r"place\s+of\s+incorporation|percentage\s+of\s+(?:ownership|voting|equity).*|"
     r"ownership(?:\s+percentage)?|page\s+\d+|significant\s+subsidiaries|\*.*)$",
@@ -700,7 +700,8 @@ _EX21_TITLE_BANNER_RE = re.compile(
 )
 _OFFSHORE_JURIS_RE = re.compile(
     r"\b(?:cayman|british\s+virgin\s+islands|b\.?v\.?i\.?|bermuda|luxembourg|ireland|"
-    r"netherlands|singapore|jersey|guernsey|mauritius|cyprus|hong\s+kong|delaware)\b",
+    r"netherlands|singapore|jersey|guernsey|mauritius|cyprus|hong\s+kong|"
+    r"isle\s+of\s+man|barbados|bahamas|panama|curacao|gibraltar)\b",
     re.IGNORECASE,
 )
 
@@ -1005,6 +1006,20 @@ _GEO_RIVAL_CLAUSE_RE = re.compile(
     re.IGNORECASE,
 )
 _GEO_CHINA_PCT_RE = re.compile(r"\b(\d{1,2}(?:\.\d+)?)\s*%")
+_GEO_TABULAR_HDR_RE = re.compile(r"\b(?:20\d\d\s+change\s+20\d\d|change\s+20\d\d\s+change)\b", re.IGNORECASE)
+_GEO_TABULAR_GROWTH_RE = re.compile(r"\d{1,3}(?:,\d{3})+\s+\(?\d{1,2}(?:\.\d+)?\)?\s*%")
+_GEO_GROWTH_VERB_RE = re.compile(
+    r"\b(?:increas(?:ed|ing)|decreas(?:ed|ing)|grew|grow(?:th|ing)?|declin(?:ed|ing)|"
+    r"rose|fell|up|down|change[ds]?|higher|lower)\b",
+    re.IGNORECASE,
+)
+_GEO_SHARE_CUE_RE = re.compile(
+    r"(?:%\s+of\s+(?:our\s+|total\s+|consolidated\s+|net\s+)?(?:revenue|revenues|sales|supply|production|"
+    r"manufacturing|cost|purchases|orders)|accounted\s+for|represented|representing|comprised|"
+    r"derived\s+from|generated\s+(?:in|from)|attributable\s+to|sourced\s+from|"
+    r"manufactured\s+in|assembled\s+in|located\s+in|\bfrom\s+(?:greater\s+)?(?:china|prc|taiwan)\b)",
+    re.IGNORECASE,
+)
 _GEO_ATTRIB_US_PAT = re.compile(
     r"\battributed\s+to\s+end\s+customers\s+based\s+in\s+the\s+united\s+states\b|\bend\s+customers\s+based\s+in\s+the\s+u\.?s\.?\b",
     re.IGNORECASE,
@@ -1012,24 +1027,35 @@ _GEO_ATTRIB_US_PAT = re.compile(
 
 
 def _extract_china_pcts(sent: str) -> list[float]:
-    """Extract percentages tightly associated with China/PRC/Taiwan clauses without bleeding from rival regions."""
+    """Extract percentages tightly associated with China/PRC/Taiwan exposure shares, excluding YoY growth changes."""
+    if _GEO_TABULAR_HDR_RE.search(sent):
+        return []
     vals: list[float] = []
     # Split multi-region breakdowns on conjunctions/semicolons so "21% from Europe and 12% from China" stays separated
     clauses = re.split(r";|\band\s+(?=\d{1,2}(?:\.\d+)?\s*%)|,\s*including\s+", sent, flags=re.IGNORECASE)
     for clause in clauses:
         if not _GEO_CHINA_TERM_RE.search(clause):
             continue
+        if not (_GEO_SHARE_CUE_RE.search(clause) or _GEO_SHARE_CUE_RE.search(sent)):
+            continue
         for tm in _GEO_CHINA_TERM_RE.finditer(clause):
-            win = clause[max(0, tm.start() - 65): min(len(clause), tm.end() + 75)]
+            w_lo = max(0, tm.start() - 65)
+            w_hi = min(len(clause), tm.end() + 75)
+            win = clause[w_lo:w_hi]
             # If the narrow window starts with a rival region percentage ("21% from Europe and 12% from China"), trim after the rival region
             for pm in _GEO_CHINA_PCT_RE.finditer(win):
                 pct_val = float(pm.group(1))
                 if not (5.0 <= pct_val <= 99.9):
                     continue
+                if _GEO_TABULAR_GROWTH_RE.search(win[max(0, pm.start() - 18): pm.end()]):
+                    continue
+                local_ctx = win[max(0, pm.start() - 35): min(len(win), pm.end() + 45)]
+                if _GEO_GROWTH_VERB_RE.search(local_ctx) and not re.search(r"%\s+of\b", local_ctx, re.IGNORECASE):
+                    continue
                 between = (
-                    win[pm.end(): tm.start() - max(0, tm.start() - 65)]
-                    if pm.end() <= (tm.start() - max(0, tm.start() - 65))
-                    else win[tm.end() - max(0, tm.start() - 65): pm.start()]
+                    win[pm.end(): tm.start() - w_lo]
+                    if pm.end() <= (tm.start() - w_lo)
+                    else win[tm.end() - w_lo: pm.start()]
                 )
                 if _GEO_RIVAL_CLAUSE_RE.search(between) and "outside the" not in between.lower():
                     continue

@@ -17,6 +17,7 @@ if str(SCRIPT_DIR) not in sys.path:
 
 from edgar_client import (
     DEFAULT_CACHE_DIR,
+    _parse_iso_date,
     extract_annual_series,
     extract_company_metadata,
     extract_sec_events,
@@ -432,8 +433,15 @@ def compute_valuation_anchor(
     hist_rev_cagr: float | None = None,
     prior_rec: dict | None = None,
     prior_ref: ReformulatedYear | None = None,
+    quote_splits: list[dict] | None = None,
 ) -> dict:
     """Compute No-Growth Anchor, Implied Residual Earnings Growth, and CAPM-free r(g) curve."""
+    if latest_shares and latest_shares.get("stale_shares_rejected"):
+        return {
+            "available": False,
+            "reason": latest_shares.get("shares_warning") or "Stale/dimensional XBRL share count rejected.",
+        }
+
     shares_out = latest_shares["val"] if latest_shares else None
     shares_src = latest_shares["source"] if latest_shares else None
     if shares_out is None:
@@ -442,6 +450,25 @@ def compute_valuation_anchor(
 
     diluted_shares = latest_rec.get("shares_diluted")
     basic_shares = latest_rec.get("shares_basic")
+
+    if quote_splits and latest_shares and latest_shares.get("filed") and shares_out is not None:
+        sh_filed_dt = _parse_iso_date(latest_shares["filed"])
+        if sh_filed_dt is not None:
+            post_filing_factor = 1.0
+            for sp in quote_splits:
+                sp_dt = _parse_iso_date(str(sp.get("date") or ""))
+                if sp_dt is not None and sp_dt > sh_filed_dt:
+                    post_filing_factor *= float(sp.get("ratio") or 1.0)
+            if abs(post_filing_factor - 1.0) > 1e-6:
+                raw_sh_before = shares_out
+                shares_out *= post_filing_factor
+                if diluted_shares and 0.3 * raw_sh_before <= diluted_shares <= 3.0 * raw_sh_before:
+                    diluted_shares *= post_filing_factor
+                if basic_shares and 0.3 * raw_sh_before <= basic_shares <= 3.0 * raw_sh_before:
+                    basic_shares *= post_filing_factor
+                if shares_src:
+                    shares_src = f"{shares_src} (split-adjusted {post_filing_factor:g}x)"
+
     if ads_ratio and ads_ratio > 0 and ads_ratio != 1.0:
         if shares_out is not None:
             shares_out = shares_out / ads_ratio
@@ -464,6 +491,14 @@ def compute_valuation_anchor(
         price * diluted_shares if (valid_diluted and diluted_shares > shares_out) else None
     )
     b0 = latest_ref.cse
+    if b0 > 1_000_000_000.0 and market_cap < 0.01 * b0 and latest_ref.net_income > 0 and (market_cap / latest_ref.net_income) < 0.25:
+        return {
+            "available": False,
+            "reason": (
+                f"Dual-class or share-class mismatch guardrail triggered: implied Market Cap ({_fmt_money(market_cap)}) "
+                f"is <1% of Book Equity ({_fmt_money(b0)}) and <0.25x Net Income; verify multi-class share count."
+            ),
+        }
     noa0 = latest_ref.noa
     nfo0 = latest_ref.nfo
     p_noa = market_cap + nfo0
@@ -1747,6 +1782,7 @@ def analyze_ticker(
         hist_rev_cagr=hist_rev_cagr,
         prior_rec=annual[-2] if len(annual) >= 2 else None,
         prior_ref=ref_rows[-2] if len(ref_rows) >= 2 else None,
+        quote_splits=quote.get("splits_up_to_cutoff"),
     )
     forensic = compute_forensic_screen(
         annual,

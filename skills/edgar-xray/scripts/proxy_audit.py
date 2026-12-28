@@ -16,8 +16,11 @@ _PLEDGE_PROHIBIT_RE = re.compile(
     r"\b(?:prohibit(?:s|ed|ing|ion|ions)?|do(?:es)?\s+not\s+permit|forbid(?:s|den)?|not\s+permitted|"
     r"may\s+not(?:\s+be)?|cannot(?:\s+be)?|must\s+not(?:\s+be)?|shall\s+not(?:\s+be)?|"
     r"barred\s+from|restricted\s+from|ban\s+on\s+pledging|not\s+allowed\s+to\s+pledge|"
-    r"none\s+of\s+our\s+(?:directors|executive|officers)|no\s+shares\s+(?:are|were|have\s+been)\s+pledged|"
-    r"no\s+(?:director|executive\s+officer)\s+(?:has|have)\s+pledged|against\s+pledging)\b",
+    r"none\s+of\s+(?:the\s+|such\s+|these\s+|our\s+)?(?:directors|executive|officers|shares|stock|"
+    r"common\s+stock|units|securities|individuals|persons|beneficial\s+owners|named\s+executive)|"
+    r"no\s+shares\s+(?:are|were|have\s+been)\s+pledged|zero\s+shares\s+(?:are|were|have\s+been)\s+pledged|"
+    r"no\s+(?:director|executive\s+officer)\s+(?:has|have)\s+pledged|against\s+pledging|"
+    r"neither\s+.{0,40}\s+nor\s+.{0,40}\s+(?:has|have)\s+pledged|not\s+(?:been\s+)?pledged)\b",
     re.IGNORECASE,
 )
 _PLEDGE_CONFIRMED_RE = re.compile(
@@ -86,17 +89,25 @@ _PROXY_RPT_STOP_RE = re.compile(
     re.IGNORECASE,
 )
 _PROXY_XREF_PRE_RE = re.compile(
-    r"\b(?:see|described\s+in|discussed\s+in|refer\s+to|section\s+titled|under\s+the\s+heading)\s*$",
+    r"(?:\b(?:see|described\s+in|discussed\s+in|refer\s+to|section\s+titled|under\s+the\s+heading)\s*$|"
+    r"(?:note\s+\d+\s*[—–-]\s*|item\s+8[.,]?\s*note\s+\d+[—–\s-]*|form\s+10-k\b.{0,45})$)",
     re.IGNORECASE,
 )
 _PROXY_ECONOMIC_CUE_RE = re.compile(
-    r"(?:\$\d|\b(?:lease[ds]?|sublease|loan(?:ed|s)?|purchase[ds]?|sold|service\s+agreement|services?|consulting|"
-    r"royalt(?:y|ies)|paid|fees?|reimburs|million|thousand|security\s+company|aircraft|revenue)\b)",
+    r"(?:\$\s?\d|\b(?:lease[ds]?|sublease|loan(?:ed|s)?\s+(?:to|from|by)|purchase[ds]?\s+(?:from|of)|sold\s+to|"
+    r"service\s+agreement|consulting\s+fee|royalt(?:y|ies)|paid\s+to|reimburs(?:ed|ement)|aircraft)\b)",
+    re.IGNORECASE,
+)
+_PROXY_DOLLAR_TX_RE = re.compile(
+    r"\$\s?\d[\d,.]*(?:\s*(?:million|billion|thousand))?\b.{0,120}\b(?:paid|incurred|reimburs|purchased|sold|leased|subleased|agreement|revenue|expense|fee)\b|"
+    r"\b(?:paid|incurred|reimburs|purchased|sold|leased|subleased|recognized|fee)\b.{0,90}\$\s?\d",
     re.IGNORECASE,
 )
 _PROXY_RPT_NOISE_RE = re.compile(
     r"\b(?:no\s+related\s+(?:person|party)\s+transactions|written\s+policy|audit\s+committee\s+reviews|"
-    r"director\s+independence|base\s+salary\s+of\s+\$1)\b",
+    r"director\s+independence|base\s+salary\s+of\s+\$1|total\s+shareholder\s+return|assumed\s+the\s+role|"
+    r"assuming\s+the\s+role|pledg(?:e|ed|es|ing)|collateral\s+for\s+a\s+loan|not\s+exceed\s+\$120,000|"
+    r"item\s+404\s+threshold)\b",
     re.IGNORECASE,
 )
 
@@ -171,29 +182,47 @@ def analyze_proxy_statement(
                 except ValueError:
                     pass
 
-    # 6. Item 404 Related-Party Section Extraction (skip cross-references & ToC; stop at CD&A/Proposals)
+    # 6. Item 404 Related-Party Section Extraction (scan all valid sections; skip ToC/cross-refs; stop at CD&A/Proposals)
     rpt_snips: list[str] = []
-    best_hdr_pos = None
+    seen_rpt: set[str] = set()
+    cand_positions: list[int] = []
     for hm in _PROXY_RPT_HDR_RE.finditer(clean_text):
         tail_chunk = clean_text[hm.end(): min(len(clean_text), hm.end() + 80)]
-        pre_chunk = clean_text[max(0, hm.start() - 40): hm.start()]
+        pre_chunk = clean_text[max(0, hm.start() - 55): hm.start()]
         if re.match(r"^\s*\.{2,}|\s+\d{1,3}\b", tail_chunk):
             continue
         if _PROXY_XREF_PRE_RE.search(pre_chunk):
             continue
-        best_hdr_pos = hm.start()
-    if best_hdr_pos is not None:
-        rpt_slice = clean_text[best_hdr_pos: min(len(clean_text), best_hdr_pos + 18000)]
+        cand_positions.append(hm.start())
+    for pos in cand_positions:
+        if len(rpt_snips) >= 3:
+            break
+        rpt_slice = clean_text[pos: min(len(clean_text), pos + 30000)]
         if len(rpt_slice) > 220:
             m_stop = _PROXY_RPT_STOP_RE.search(rpt_slice[200:])
             if m_stop:
                 rpt_slice = rpt_slice[: 200 + m_stop.start()]
-        for sent in _split_sentences(rpt_slice, max_sentences=120):
+        slice_has_affiliate_ctx = bool(
+            re.search(
+                r"\b(?:controlling\s+(?:stockholder|shareholder)|wholly\s+owned\s+subsidiary\s+of|"
+                r"related\s+(?:person|party)\s+transactions|affiliated\s+with)\b",
+                rpt_slice[:8000],
+                re.IGNORECASE,
+            )
+        )
+        for sent in _split_sentences(rpt_slice, max_sentences=240):
             if _PROXY_RPT_NOISE_RE.search(sent):
                 continue
-            if _PROXY_PRINCIPAL_RE.search(sent) and _PROXY_ECONOMIC_CUE_RE.search(sent):
-                if len(rpt_snips) < 3:
+            has_principal = bool(_PROXY_PRINCIPAL_RE.search(sent))
+            has_econ = bool(_PROXY_ECONOMIC_CUE_RE.search(sent))
+            has_dollar_tx = bool(_PROXY_DOLLAR_TX_RE.search(sent))
+            if (has_principal and has_econ) or (slice_has_affiliate_ctx and has_dollar_tx):
+                norm_s = sent.strip().lower()
+                if norm_s not in seen_rpt:
+                    seen_rpt.add(norm_s)
                     rpt_snips.append(sent)
+                if len(rpt_snips) >= 3:
+                    break
 
     sop_pct = say_on_pay_vals[0] if say_on_pay_vals else None
     sop_dissent_flag = bool(sop_pct is not None and sop_pct < 75.0)

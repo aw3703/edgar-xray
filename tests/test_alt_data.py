@@ -25,6 +25,51 @@ class TestAltData(unittest.TestCase):
         self.assertFalse(alt_data.is_ambiguous_query("Palo Alto Networks"))
 
     def test_usaspending_yoy_and_timeout_fallback(self) -> None:
+        # Monthly rolling T12M vs prior 12M (ignores partial-year YTD boundary distortions)
+        monthly_resp = {
+            "results": [
+                {"time_period": {"fiscal_year": "2025", "month": str(m)}, "aggregated_amount": 100_000_000.0 / 12.0}
+                for m in range(4, 13)
+            ]
+            + [
+                {"time_period": {"fiscal_year": "2026", "month": str(m)}, "aggregated_amount": 100_000_000.0 / 12.0 if m <= 3 else 60_000_000.0 / 12.0}
+                for m in range(1, 13)
+            ]
+            + [
+                {"time_period": {"fiscal_year": "2027", "month": str(m)}, "aggregated_amount": 60_000_000.0 / 12.0}
+                for m in range(1, 4)
+            ]
+        }
+        with mock.patch.object(alt_data, "_alt_http_json", return_value=monthly_resp):
+            m_res = alt_data.fetch_usaspending_contracts("PALANTIR TECHNOLOGIES INC.", 7372, use_cache=False)
+        self.assertTrue(m_res["available"])
+        self.assertAlmostEqual(m_res["trailing_12m_amount"], 60_000_000.0, places=2)
+        self.assertAlmostEqual(m_res["prior_12m_amount"], 100_000_000.0, places=2)
+        self.assertAlmostEqual(m_res["yoy_pct"], -0.40, places=4)
+        self.assertTrue(m_res["flag"])
+        self.assertIn("Trailing 12M obligations", m_res["note"])
+
+        # Partial current FY2027 (3 months at steady $10M/mo run-rate) must NOT trigger a false cliff
+        steady_monthly = {
+            "results": [
+                {"time_period": {"fiscal_year": "2025", "month": str(m)}, "aggregated_amount": 10_000_000.0}
+                for m in range(4, 13)
+            ]
+            + [
+                {"time_period": {"fiscal_year": "2026", "month": str(m)}, "aggregated_amount": 10_000_000.0}
+                for m in range(1, 13)
+            ]
+            + [
+                {"time_period": {"fiscal_year": "2027", "month": str(m)}, "aggregated_amount": 10_000_000.0}
+                for m in range(1, 4)
+            ]
+        }
+        with mock.patch.object(alt_data, "_alt_http_json", return_value=steady_monthly):
+            s_res = alt_data.fetch_usaspending_contracts("PALANTIR TECHNOLOGIES INC.", 7372, use_cache=False)
+        self.assertAlmostEqual(s_res["yoy_pct"], 0.0, places=4)
+        self.assertFalse(s_res["flag"])
+
+        # Legacy fiscal-year fallback still works cleanly
         fake_resp = {
             "results": [
                 {"time_period": {"fiscal_year": "2024"}, "aggregated_amount": 100_000_000.0},

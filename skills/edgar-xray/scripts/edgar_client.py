@@ -342,11 +342,12 @@ def fetch_market_quote(
         raise ValueError(f"Invalid --as-of date '{as_of_date}'; expected YYYY-MM-DD.")
     if as_of_dt is not None:
         p1 = int(datetime.combine(as_of_dt - timedelta(days=190), datetime.min.time(), tzinfo=timezone.utc).timestamp())
-        p2 = int(datetime.combine(as_of_dt + timedelta(days=1), datetime.min.time(), tzinfo=timezone.utc).timestamp())
-        url = f"https://query1.finance.yahoo.com/v8/finance/chart/{sym}?period1={p1}&period2={p2}&interval=1d"
+        p2_dt = max(as_of_dt + timedelta(days=1), date.today() + timedelta(days=1))
+        p2 = int(datetime.combine(p2_dt, datetime.min.time(), tzinfo=timezone.utc).timestamp())
+        url = f"https://query1.finance.yahoo.com/v8/finance/chart/{sym}?period1={p1}&period2={p2}&interval=1d&events=splits"
         cache_ttl = 86400
     else:
-        url = f"https://query1.finance.yahoo.com/v8/finance/chart/{sym}?range=6mo&interval=1d"
+        url = f"https://query1.finance.yahoo.com/v8/finance/chart/{sym}?range=6mo&interval=1d&events=splits"
         cache_ttl = 300
     data = _http_get_json(
         url,
@@ -364,6 +365,36 @@ def fetch_market_quote(
     timestamps = res.get("timestamp") or []
     closes_raw = (res.get("indicators", {}).get("quote") or [{}])[0].get("close") or []
     vols_raw = (res.get("indicators", {}).get("quote") or [{}])[0].get("volume") or []
+
+    parsed_splits: list[dict] = []
+    raw_splits = (res.get("events") or {}).get("splits") or {}
+    if isinstance(raw_splits, dict):
+        for sp_key, sp in raw_splits.items():
+            if not isinstance(sp, dict):
+                continue
+            try:
+                num = float(sp.get("numerator") or 0.0)
+                den = float(sp.get("denominator") or 0.0)
+            except (TypeError, ValueError):
+                continue
+            if num <= 0 or den <= 0:
+                continue
+            raw_dt = sp.get("date") if sp.get("date") is not None else sp_key
+            sp_dt: date | None = None
+            if isinstance(raw_dt, (int, float)):
+                sp_dt = datetime.fromtimestamp(int(raw_dt), tz=timezone.utc).date()
+            elif isinstance(raw_dt, str):
+                sp_dt = _parse_iso_date(raw_dt[:10])
+            if sp_dt is None:
+                continue
+            parsed_splits.append(
+                {
+                    "date": sp_dt.isoformat(),
+                    "ratio": num / den,
+                    "split_ratio": str(sp.get("splitRatio") or f"{num:g}:{den:g}"),
+                }
+            )
+    parsed_splits.sort(key=lambda s: s["date"])
 
     if as_of_dt is not None:
         filt_c: list[float | None] = []
@@ -391,6 +422,19 @@ def fetch_market_quote(
             price = closes[-1]
         high_52w = meta.get("fiftyTwoWeekHigh")
         low_52w = meta.get("fiftyTwoWeekLow")
+
+    cutoff_dt = as_of_dt or date.today()
+    splits_up_to_cutoff = [s for s in parsed_splits if (_parse_iso_date(s["date"]) or cutoff_dt) <= cutoff_dt]
+    post_asof_split_factor = 1.0
+    if as_of_dt is not None:
+        for sp in parsed_splits:
+            sp_dt_parsed = _parse_iso_date(sp["date"])
+            if sp_dt_parsed is not None and sp_dt_parsed > as_of_dt:
+                post_asof_split_factor *= sp["ratio"]
+        if abs(post_asof_split_factor - 1.0) > 1e-6:
+            price = float(price) * post_asof_split_factor if price is not None else None
+            high_52w = float(high_52w) * post_asof_split_factor if high_52w is not None else None
+            low_52w = float(low_52w) * post_asof_split_factor if low_52w is not None else None
 
     valid_dv_pairs = [
         (float(c), float(v))
@@ -472,6 +516,8 @@ def fetch_market_quote(
         "adtv_20d_usd": adtv_20d_usd,
         "days_to_liquidate_10m": days_to_liquidate_10m,
         "liquidity_tier": liquidity_tier,
+        "splits_up_to_cutoff": splits_up_to_cutoff,
+        "post_asof_split_factor": post_asof_split_factor,
     }
 
 
@@ -1087,7 +1133,10 @@ def _closest_match(target_end: str, candidates: dict[str, dict], tol_days: int =
     return best_rec
 
 
-def _latest_any_filing_shares(facts_root: dict) -> dict | None:
+def _latest_any_filing_shares(
+    facts_root: dict,
+    latest_period_end: str | None = None,
+) -> dict | None:
     """Return most recent common shares outstanding across 10-K/10-Q/20-F with typo-anomaly guard."""
     candidates: list[tuple[str, str, int, float, str]] = []
     priority_tags = [
@@ -1162,6 +1211,22 @@ def _latest_any_filing_shares(facts_root: dict) -> dict | None:
                 )
 
     filed_str, end_str, _prio, val, src = chosen
+    if latest_period_end:
+        fy_dt = _parse_iso_date(latest_period_end)
+        sh_dt = _parse_iso_date(end_str)
+        if fy_dt is not None and sh_dt is not None and (fy_dt - sh_dt).days > 540:
+            return {
+                "val": None,
+                "end": end_str,
+                "filed": filed_str,
+                "source": src,
+                "stale_shares_rejected": True,
+                "shares_warning": (
+                    f"Stale/dimensional share count rejected: latest undimensioned XBRL share tag {src} ended {end_str} "
+                    f"(>540d before FY end {latest_period_end}). Dual-class or dimensional issuers omit consolidated "
+                    "per-class shares from SEC companyfacts; Market Cap & per-share anchors disabled."
+                ),
+            }
     return {"val": val, "end": end_str, "filed": filed_str, "source": src, "shares_warning": shares_warning}
 
 
@@ -1415,7 +1480,8 @@ def extract_annual_series(company_facts: dict, max_years: int = 8) -> dict:
     )
 
     is_foreign_20f = any("20-F" in f for f in observed_forms) and "10-K" not in observed_forms
-    latest_shares = _latest_any_filing_shares(facts_root)
+    latest_period_end = annual_records[-1]["period_end"] if annual_records else None
+    latest_shares = _latest_any_filing_shares(facts_root, latest_period_end=latest_period_end)
     currency_warning = None
     if locked_unit != "USD":
         currency_warning = (

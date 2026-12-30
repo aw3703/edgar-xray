@@ -350,6 +350,27 @@ class TestPitStatisticalCalibration(unittest.TestCase):
 
         self.assertEqual(len(pit_validator.INSTITUTIONAL_20_CASES), 20)
 
+    def test_cli_json_shorthand_flag(self) -> None:
+        sample_res = {"ticker": "BRK-B", "ok": True}
+        with (
+            mock.patch.object(value_engine, "analyze_ticker", return_value=sample_res),
+            mock.patch.object(sys, "argv", ["value_engine.py", "BRK-B", "--json", "--no-quote"]),
+            mock.patch("sys.stdout", new_callable=io.StringIO) as buf1,
+        ):
+            rc1 = value_engine.main()
+        self.assertEqual(rc1, 0)
+        self.assertEqual(json.loads(buf1.getvalue()), sample_res)
+
+        sample_xray = {"ticker": "NVDA", "pro": {}}
+        with (
+            mock.patch.object(xray_engine, "run_xray_analysis", return_value=sample_xray),
+            mock.patch.object(sys, "argv", ["xray_engine.py", "NVDA", "--json", "--no-quote"]),
+            mock.patch("sys.stdout", new_callable=io.StringIO) as buf2,
+        ):
+            rc2 = xray_engine.main()
+        self.assertEqual(rc2, 0)
+        self.assertEqual(json.loads(buf2.getvalue()), sample_xray)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -3686,8 +3686,11 @@ def main() -> int:
     parser.add_argument("--llm-audit", action="store_true", help="Opt-in unattended interrogation via OpenAI-compatible API (requires OPENAI_API_KEY)")
     parser.add_argument("--llm-model", default=None, help="OpenAI-compatible model ID for --llm-audit (default env EDGAR_XRAY_LLM_MODEL or gpt-6.3-astra)")
     parser.add_argument("--format", choices=["markdown", "json"], default="markdown")
+    parser.add_argument("--json", action="store_true", help="Shorthand for --format json")
     parser.add_argument("--no-cache", action="store_true")
     args = parser.parse_args()
+    if args.json:
+        args.format = "json"
 
     wl_tickers: list[str] = []
     if args.watchlist:

@@ -68,6 +68,16 @@ Run cleanly without future data leakage via `python3 skills/edgar-xray/scripts/p
 
 ---
 
+## Example SEC Reports
+
+Generated sample outputs checked into [`examples/`](examples/):
+
+- **[examples/BRK-B_value_report.md](examples/BRK-B_value_report.md)** — `value_engine.py` screen for Berkshire Hathaway (`CIK 0001067983`, `SIC 6331`): recovers `2,124.5M` Class-B-equivalent shares via `sec:R1.htm` (`$1.26T` market cap at `$590.88`, `1.75x` P/B, `18.75x` P/E on `$66.97B` FY2025 GAAP NI), applies the `FINANCIAL_SECTOR_EXCLUDED` guardrail with `$0.00` identity error, and computes `40.7%` speculation weight (`8.55%` implied `g`) with `$270.31B` TTM revenue through `2026-09-30`.
+- **[examples/LLY_segment_report.md](examples/LLY_segment_report.md)** — `xray_engine.py` report for Eli Lilly (`CIK 0000059478`, `SIC 2834`, `BIOTECH_PHARMA` lens, run with `--skip-10k --skip-form4`): shows `$1.27T` market cap (`$1,350.39`, `61.55x` P/E, `81.9%` speculation weight, `7.53%` implied `g`), `$0.00` identity audit on `$65.18B` FY2025 revenue (`47.7%` RNOA), `F-Score 7/9`, `Q = 14.56%`, `S-Score 0.929`, `$476.73/sh` probability-weighted lattice (`66.7%` option-dominated market cap), and `Dechow F = 1.60`.
+- **[examples/NVDA_xray_report.md](examples/NVDA_xray_report.md)** — `xray_engine.py` report for NVIDIA (`CIK 0001045810`, `SIC 3674`, `SEMI_AI_HARDWARE` lens, run with `--skip-10k --skip-form4`): shows `$3.36T` market cap (`$140.11`, `28.01x` P/E, `60.3%` speculation weight), `FY2026` revenue `$215.94B` (`159.7%` RNOA, `$0.00` identity audit), `+168.1%` YoY finished-goods inventory skew, `$22.25B` non-marketable equity (`10.8%` of assets), `Beneish M = -1.15`, `2026-12-04` `NT 10-Q` narrative extraction, and 4-peer benchmarking (`AMD`, `AVGO`, `QCOM`, `INTC`).
+
+---
+
 ## CLI Cookbook
 
 ```bash

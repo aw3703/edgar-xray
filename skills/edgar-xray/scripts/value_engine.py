@@ -2298,8 +2298,11 @@ def main() -> int:
     parser.add_argument("--no-quote", action="store_true", help="Skip live Yahoo Finance quote fetch (SEC EDGAR only)")
     parser.add_argument("--as-of", default=None, help="Point-in-time historical cutoff YYYY-MM-DD (zero lookahead across SEC & prices)")
     parser.add_argument("--format", choices=["markdown", "json"], default="markdown")
+    parser.add_argument("--json", action="store_true", help="Shorthand for --format json")
     parser.add_argument("--no-cache", action="store_true", help="Disable local HTTP cache")
     args = parser.parse_args()
+    if args.json:
+        args.format = "json"
 
     target = args.cik if args.cik else args.ticker
     res = analyze_ticker(

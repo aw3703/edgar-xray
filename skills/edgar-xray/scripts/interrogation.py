@@ -42,10 +42,22 @@ SECTION_D_PROMPT = (
     "  7. **Steelman Counter-Thesis**: Cite exact `[E#]`/`[D#]`/`[M#]` IDs for at least 2 concrete, data-backed reasons why the bearish signals could be benign, conservative under intangible-capital rules, or already priced in."
 )
 
-_LEGAL_SUFFIX_RE = re.compile(
-    r"(?:,?\s+(?:inc(?:orporated)?|corp(?:oration)?|ltd|limited|plc|llc|llp|lp|co(?:mpany)?|holdings?|group|n\.?v\.?|s\.?a\.?|a\.?g\.?|s\.?e\.?|ab|oyj|kgaa)\.?)+$",
+_SINGLE_LEGAL_SUFFIX_RE = re.compile(
+    r"(?:,\s*|\s+)(?:incorporated|inc|corporation|corp|limited|ltd|plc|llc|llp|lp|"
+    r"company|co|holdings|holding|group|n\.v|nv|s\.a|sa|a\.g|ag|s\.e|se|ab|oyj|kgaa)\.?$",
     re.IGNORECASE,
 )
+
+
+def _strip_legal_suffixes(name: str) -> str:
+    """Iteratively strip trailing corporate legal suffixes without nested regex quantifiers."""
+    cur = name.strip()
+    for _ in range(8):
+        updated = _SINGLE_LEGAL_SUFFIX_RE.sub("", cur).strip(" ,.-")
+        if updated == cur:
+            break
+        cur = updated
+    return cur
 
 _GENERIC_INDUSTRY_NOUNS = {
     "networks",
@@ -161,7 +173,7 @@ def build_blind_redaction_map(payload: dict) -> dict:
         legend["[TARGET_CO]"] = name
         # Strip SEC trailing state/exchange noise such as "/DE" or "/NV"
         base_name = re.sub(r"/[A-Z]{2,3}$", "", name).strip()
-        stem = _LEGAL_SUFFIX_RE.sub("", base_name).strip(" ,.-")
+        stem = _strip_legal_suffixes(base_name)
 
         variants: list[str] = [name, base_name]
         if stem:

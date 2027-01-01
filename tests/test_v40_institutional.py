@@ -6,6 +6,7 @@ import io
 import json
 import sys
 import tempfile
+import time
 import unittest
 import urllib.error
 import zipfile
@@ -18,6 +19,7 @@ sys.path.insert(0, str(SCRIPTS_DIR))
 import alt_data  # noqa: E402
 import edgar_client  # noqa: E402
 import filing_diff  # noqa: E402
+import interrogation  # noqa: E402
 import pit_validator  # noqa: E402
 import table_parser  # noqa: E402
 import value_engine  # noqa: E402
@@ -370,6 +372,19 @@ class TestPitStatisticalCalibration(unittest.TestCase):
             rc2 = xray_engine.main()
         self.assertEqual(rc2, 0)
         self.assertEqual(json.loads(buf2.getvalue()), sample_xray)
+
+    def test_legal_suffix_stripping_and_redos_resilience(self) -> None:
+        self.assertEqual(interrogation._strip_legal_suffixes("ASML Holding N.V."), "ASML")
+        self.assertEqual(interrogation._strip_legal_suffixes("Foo Group Inc."), "Foo")
+        self.assertEqual(interrogation._strip_legal_suffixes("Bar Holdings Ltd."), "Bar")
+        self.assertEqual(interrogation._strip_legal_suffixes("Baz S.A."), "Baz")
+
+        adversarial = "Example" + (". se" * 5000) + "!"
+        t0 = time.monotonic()
+        stripped = interrogation._strip_legal_suffixes(adversarial)
+        elapsed = time.monotonic() - t0
+        self.assertEqual(stripped, adversarial)
+        self.assertLess(elapsed, 0.2)
 
 
 if __name__ == "__main__":

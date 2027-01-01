@@ -3832,15 +3832,15 @@ def main() -> int:
         payload["llm_audit"] = audit_res
 
     if args.format == "json":
-        print(json.dumps(payload, indent=2))
+        sys.stdout.write(f"{json.dumps(payload, indent=2)}\n")
     elif args.llm_audit and audit_res is not None:
-        print(dossier_md)
-        print(f"\n---\n\n# Frontier Model Interrogation (`{audit_res['model']}`)\n")
-        print(audit_res["analysis_markdown"])
+        sys.stdout.write(f"{dossier_md}\n")
+        sys.stdout.write(f"\n---\n\n# Frontier Model Interrogation (`{audit_res['model']}`)\n\n")
+        sys.stdout.write(f"{audit_res['analysis_markdown']}\n")
     elif args.dossier and dossier_md is not None:
-        print(dossier_md)
+        sys.stdout.write(f"{dossier_md}\n")
     else:
-        print(format_xray_markdown(payload))
+        sys.stdout.write(f"{format_xray_markdown(payload)}\n")
     return 0
 
 
